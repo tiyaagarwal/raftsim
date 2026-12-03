@@ -7,6 +7,7 @@
  * That is what lets the simulator run it deterministically.
  */
 import { InvariantViolation } from "./invariants.ts";
+import { KvStore } from "./kv.ts";
 import type { Cancel } from "./sim.ts";
 
 export type NodeId = number;
@@ -110,7 +111,7 @@ export type ProposeResult =
 
 export class RaftNode {
   readonly id: NodeId;
-  readonly kv = new Map<string, string>();
+  readonly kv = new KvStore();
 
   readonly #peers: readonly NodeId[];
   readonly #state: PersistentState;
@@ -411,7 +412,7 @@ export class RaftNode {
     while (this.#lastApplied < this.#commitIndex) {
       this.#lastApplied++;
       const entry = this.#state.log[this.#lastApplied - 1] as Entry;
-      if (entry.command.kind === "set") this.kv.set(entry.command.key, entry.command.value);
+      this.kv.apply(entry.command);
       this.#host.onApply?.(this.id, this.#lastApplied, entry);
     }
   }
