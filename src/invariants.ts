@@ -12,7 +12,8 @@ export type Invariant =
   | "LogMatching"
   | "LeaderCompleteness"
   | "StateMachineSafety"
-  | "AppliedInOrder";
+  | "AppliedInOrder"
+  | "ExactlyOnce";
 
 export class InvariantViolation extends Error {
   readonly invariant: Invariant;
