@@ -28,7 +28,7 @@ function waitApplied(c: Cluster, key: string, value: string, nodes = c.upNodes()
  */
 function writeEverywhere(c: Cluster, key: string, value: string): void {
   const cmd = set(key, value);
-  const id = (cmd as Extract<Command, { kind: "set" }>).id;
+  const id = (cmd as Exclude<Command, { kind: "noop" }>).id;
   assert.ok(
     c.runUntil(() => {
       const l = c.leader();

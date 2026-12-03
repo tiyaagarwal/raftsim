@@ -32,7 +32,9 @@ export function sameEntry(a: Entry, b: Entry): boolean {
 
 function describe(e: Entry | undefined): string {
   if (e === undefined) return "<missing>";
-  return e.command.kind === "noop" ? `noop@t${e.term}` : `set(${e.command.key}=${e.command.value})@t${e.term}`;
+  const c = e.command;
+  if (c.kind === "noop") return `noop@t${e.term}`;
+  return `${c.kind}(${c.key}${c.kind === "set" ? "=" : "+="}${c.value})@t${e.term}`;
 }
 
 export class SafetyChecker {
