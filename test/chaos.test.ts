@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { runChaos } from "../src/chaos.ts";
+import { InvariantViolation, SafetyChecker } from "../src/invariants.ts";
+import type { Entry } from "../src/raft.ts";
+
+const set = (term: number, id: string): Entry => ({ term, command: { kind: "set", key: "k", value: id, id } });
+
+describe("SafetyChecker", () => {
+  it("flags two leaders in one term", () => {
+    const c = new SafetyChecker();
+    c.leaderElected(1, 3, []);
+    assert.throws(() => c.leaderElected(2, 3, []), (e: unknown) => e instanceof InvariantViolation && e.invariant === "ElectionSafety");
+  });
+
+  it("flags a leader missing a committed entry", () => {
+    const c = new SafetyChecker();
+    c.entryCommitted(1, 1, set(1, "a"));
+    assert.throws(() => c.leaderElected(2, 2, [set(2, "b")]), /LeaderCompleteness/);
+  });
+
+  it("flags two different entries committed at one index", () => {
+    const c = new SafetyChecker();
+    c.entryCommitted(1, 1, set(1, "a"));
+    assert.throws(() => c.entryCommitted(2, 1, set(2, "b")), /StateMachineSafety/);
+  });
+
+  it("flags out-of-order or uncommitted applies", () => {
+    const c = new SafetyChecker();
+    c.nodeStarted(1);
+    c.entryCommitted(1, 1, set(1, "a"));
+    c.entryCommitted(1, 2, set(1, "b"));
+    assert.throws(() => c.entryApplied(1, 2, set(1, "b")), /AppliedInOrder/);
+    c.entryApplied(1, 1, set(1, "a"));
+    assert.throws(() => c.entryApplied(1, 2, set(1, "zzz")), /StateMachineSafety/);
+  });
+
+  it("flags logs that agree on a term but differ below it", () => {
+    const c = new SafetyChecker();
+    const logs = new Map([
+      [1, [set(1, "a"), set(2, "x")]],
+      [2, [set(1, "b"), set(2, "x")]],
+    ]);
+    assert.throws(() => c.checkLogs(logs), /LogMatching/);
+    c.checkLogs(new Map([[1, [set(1, "a"), set(2, "x")]], [2, [set(1, "a"), set(3, "y")]]]));
+  });
+});
+
+describe("chaos", () => {
+  it("keeps every safety invariant and recovers across 300 seeds", () => {
+    for (let seed = 1; seed <= 300; seed++) {
+      const r = runChaos({ seed });
+      assert.ok(r.committed > 0, `seed ${seed} committed nothing`);
+    }
+  });
+
+  it("works for 3- and 7-node clusters", () => {
+    for (let seed = 1; seed <= 60; seed++) {
+      runChaos({ seed, size: 3 });
+      runChaos({ seed, size: 7 });
+    }
+  });
+
+  it("catches the figure-8 bug when previous-term commits are allowed", () => {
+    // Seed 1141 is a known reproduction: an entry from term 1 is "committed" by
+    // replica count, then a node holding a conflicting term-6 entry wins term 17.
+    assert.throws(
+      () => runChaos({ seed: 1141, raft: { unsafeCommitPreviousTerms: true } }),
+      (e: unknown) => e instanceof InvariantViolation && e.invariant === "LeaderCompleteness",
+    );
+    // The same schedule is safe with the real commit rule.
+    assert.doesNotThrow(() => runChaos({ seed: 1141 }));
+  });
+});
