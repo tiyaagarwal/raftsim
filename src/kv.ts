@@ -1,15 +1,26 @@
 /**
- * The replicated state machine: a string key-value store.
+ * The replicated state machine: a string key-value store with client sessions.
  *
  * Every node applies committed commands to its own KvStore strictly in log
  * order, so two nodes that applied the same prefix hold identical stores.
  * Keeping it out of RaftNode means the protocol code never depends on what
  * the commands mean.
+ *
+ * Sessions give exactly-once semantics (Raft thesis, section 6.3). A client
+ * that times out cannot tell whether its write was lost or merely slow, so it
+ * retries, and both copies may end up committed. The store remembers the
+ * highest sequence number it has applied for each client and skips anything
+ * at or below it. The session table is part of the replicated state, so every
+ * replica, including a future leader, skips the same duplicates.
  */
 import type { Command } from "./raft.ts";
 
+export type ApplyOutcome = "applied" | "duplicate" | "noop";
+
 export class KvStore {
   readonly #data = new Map<string, string>();
+  /** client id -> highest sequence number applied */
+  readonly #sessions = new Map<string, number>();
 
   get(key: string): string | undefined {
     return this.#data.get(key);
@@ -23,8 +34,24 @@ export class KvStore {
     return this.#data.size;
   }
 
-  apply(command: Command): void {
-    if (command.kind === "set") this.#data.set(command.key, command.value);
+  /** Highest sequence number applied for `client`, or 0 if none. */
+  lastSeq(client: string): number {
+    return this.#sessions.get(client) ?? 0;
+  }
+
+  apply(command: Command): ApplyOutcome {
+    if (command.kind === "noop") return "noop";
+    const { session } = command;
+    if (session !== undefined) {
+      if (session.seq <= this.lastSeq(session.client)) return "duplicate";
+      this.#sessions.set(session.client, session.seq);
+    }
+    if (command.kind === "set") {
+      this.#data.set(command.key, command.value);
+    } else {
+      this.#data.set(command.key, (this.#data.get(command.key) ?? "") + command.value);
+    }
+    return "applied";
   }
 
   /** Canonical, order-independent view of the contents, for comparing replicas. */

@@ -12,9 +12,25 @@ import type { Cancel } from "./sim.ts";
 
 export type NodeId = number;
 
+/**
+ * Identifies a client request for exactly-once execution: a client numbers its
+ * requests 1, 2, 3, ... and has at most one outstanding at a time, retrying it
+ * (with the same number) until it sees the result.
+ */
+export interface Session {
+  readonly client: string;
+  readonly seq: number;
+}
+
 export type Command =
   | { readonly kind: "noop" }
-  | { readonly kind: "set"; readonly key: string; readonly value: string; readonly id: string };
+  | {
+      readonly kind: "set" | "append";
+      readonly key: string;
+      readonly value: string;
+      readonly id: string;
+      readonly session?: Session;
+    };
 
 export interface Entry {
   readonly term: number;
