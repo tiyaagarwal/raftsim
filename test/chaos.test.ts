@@ -62,13 +62,32 @@ describe("chaos", () => {
   });
 
   it("catches the figure-8 bug when previous-term commits are allowed", () => {
-    // Seed 1141 is a known reproduction: an entry from term 1 is "committed" by
-    // replica count, then a node holding a conflicting term-6 entry wins term 17.
+    // Seed 6925 is a known reproduction: an entry from term 10 is "committed" by
+    // replica count, then a node holding a conflicting term-13 entry wins term 19.
     assert.throws(
-      () => runChaos({ seed: 1141, raft: { unsafeCommitPreviousTerms: true } }),
+      () => runChaos({ seed: 6925, raft: { unsafeCommitPreviousTerms: true } }),
       (e: unknown) => e instanceof InvariantViolation && e.invariant === "LeaderCompleteness",
     );
     // The same schedule is safe with the real commit rule.
-    assert.doesNotThrow(() => runChaos({ seed: 1141 }));
+    assert.doesNotThrow(() => runChaos({ seed: 6925 }));
+  });
+});
+
+describe("client sessions", () => {
+  it("absorb retries: every acknowledged request is applied exactly once", () => {
+    let retries = 0;
+    for (let seed = 1; seed <= 100; seed++) {
+      const r = runChaos({ seed, clients: 4 });
+      assert.ok(r.requests > 0, `seed ${seed} acknowledged no client requests`);
+      retries += r.retries;
+    }
+    assert.ok(retries > 0, "the scenario never made a client retry, so it tests nothing");
+  });
+
+  it("without sessions, retried requests are double-applied and the check catches it", () => {
+    assert.throws(
+      () => runChaos({ seed: 1, unsafeNoSessions: true }),
+      (e: unknown) => e instanceof InvariantViolation && e.invariant === "ExactlyOnce",
+    );
   });
 });

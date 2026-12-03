@@ -7,8 +7,8 @@
  * must elect a leader, commit a final write, and converge on one state.
  */
 import { Cluster, type NetworkConfig } from "./cluster.ts";
-import { sameEntry } from "./invariants.ts";
-import type { NodeId, RaftConfig } from "./raft.ts";
+import { InvariantViolation, sameEntry } from "./invariants.ts";
+import type { Command, NodeId, RaftConfig } from "./raft.ts";
 import { Rng } from "./rng.ts";
 
 export interface ChaosOptions {
@@ -18,6 +18,14 @@ export interface ChaosOptions {
   readonly ticks?: number;
   readonly network?: Partial<NetworkConfig>;
   readonly raft?: Partial<RaftConfig>;
+  /** Clients issuing session-tagged appends, one outstanding request each. */
+  readonly clients?: number;
+  /**
+   * DELIBERATELY UNSAFE. Clients still retry but send no session, so the
+   * state machine cannot recognise duplicates. Exists so tests can show the
+   * exactly-once check catches double-applied retries.
+   */
+  readonly unsafeNoSessions?: boolean;
   readonly trace?: (line: string) => void;
 }
 
@@ -27,6 +35,9 @@ export interface ChaosReport {
   readonly terms: number;
   readonly committed: number;
   readonly proposals: number;
+  /** Session requests acknowledged, and re-proposals the clients made for them. */
+  readonly requests: number;
+  readonly retries: number;
   readonly crashes: number;
   readonly partitions: number;
   readonly messages: number;
@@ -46,6 +57,85 @@ export const DEFAULT_CHAOS_NETWORK: Partial<NetworkConfig> = Object.freeze({
   duplicateRate: 0.02,
 });
 
+/**
+ * A client with at most one outstanding request. It re-proposes the request
+ * every time it is polled until the current leader has applied it, which is
+ * how a real client behaves when it cannot tell a lost write from a slow one.
+ */
+class SessionClient {
+  readonly name: string;
+  readonly #withSession: boolean;
+  #seq = 0;
+  #pending: Exclude<Command, { kind: "noop" }> | null = null;
+  #proposed = false;
+  /** Every token this client was told succeeded, in order. */
+  readonly acked: string[] = [];
+  retries = 0;
+
+  constructor(name: string, withSession: boolean) {
+    this.name = name;
+    this.#withSession = withSession;
+  }
+
+  get idle(): boolean {
+    return this.#pending === null;
+  }
+
+  issue(): void {
+    if (this.#pending !== null) throw new Error("client already has a request outstanding");
+    const seq = ++this.#seq;
+    const token = `${this.name}.${seq};`;
+    this.#pending = {
+      kind: "append",
+      key: "log",
+      value: token,
+      id: `${this.name}-${seq}`,
+      ...(this.#withSession && { session: { client: this.name, seq } }),
+    };
+    this.#proposed = false;
+  }
+
+  poll(cluster: Cluster): void {
+    const cmd = this.#pending;
+    if (cmd === null) return;
+    const leader = cluster.leader();
+    if (leader === null) return;
+    // Acknowledge once the request is applied on the leader the client reached.
+    const applied = leader.log.findIndex((e) => e.command.kind !== "noop" && e.command.id === cmd.id);
+    if (applied >= 0 && applied < leader.lastApplied) {
+      this.acked.push(cmd.value);
+      this.#pending = null;
+      return;
+    }
+    if (leader.propose(cmd).ok) {
+      if (this.#proposed) this.retries++;
+      this.#proposed = true;
+    }
+  }
+}
+
+/**
+ * Every acknowledged request must be in the final state exactly once, and
+ * each client's requests must appear in the order it issued them.
+ */
+function checkExactlyOnce(value: string, clients: readonly SessionClient[]): void {
+  const tokens = value.split(";").filter((t) => t !== "").map((t) => `${t};`);
+  const seen = new Map<string, number>();
+  for (const t of tokens) seen.set(t, (seen.get(t) ?? 0) + 1);
+  for (const [t, n] of seen) {
+    if (n > 1) throw new InvariantViolation("ExactlyOnce", `request ${t} was applied ${n} times`);
+  }
+  for (const c of clients) {
+    for (const t of c.acked) {
+      if (!seen.has(t)) throw new InvariantViolation("ExactlyOnce", `acknowledged request ${t} is missing`);
+    }
+    const order = tokens.filter((t) => t.startsWith(`${c.name}.`));
+    if (order.join("") !== c.acked.join("")) {
+      throw new InvariantViolation("ExactlyOnce", `client ${c.name} requests applied out of order`);
+    }
+  }
+}
+
 export function runChaos(opts: ChaosOptions): ChaosReport {
   const size = opts.size ?? 5;
   const ticks = opts.ticks ?? 20_000;
@@ -63,6 +153,17 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   let crashes = 0;
   let partitions = 0;
   let writeId = 0;
+  const clientRng = new Rng(opts.seed * 104_729 + 3);
+  const clients = Array.from(
+    { length: opts.clients ?? 3 },
+    (_, i) => new SessionClient(`c${i + 1}`, opts.unsafeNoSessions !== true),
+  );
+  const pollClients = (): void => {
+    for (const c of clients) {
+      c.poll(cluster);
+      if (c.idle && clientRng.chance(0.5)) c.issue();
+    }
+  };
 
   const propose = (): void => {
     const id = `w${++writeId}`;
@@ -72,6 +173,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
 
   while (cluster.now < ticks) {
     cluster.runFor(rng.int(100, 600));
+    pollClients();
     const down = cluster.ids.filter((id) => !cluster.isUp(id));
     const roll = rng.next();
     if (roll < 0.35) {
@@ -113,6 +215,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
       return false;
     }
     if (leader.kv.get("final") !== finalId) return false;
+    for (const c of clients) c.poll(cluster);
+    if (!clients.every((c) => c.idle)) return false;
     return cluster.upNodes().every((n) => n.lastApplied === leader.commitIndex && n.term === leader.term);
   };
   if (!cluster.runUntil(converged, 20_000)) {
@@ -131,6 +235,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
       throw new LivenessFailure(`node ${n.id} state machine diverged after convergence`);
     }
   }
+  // ...every client request took effect exactly once...
+  checkExactlyOnce(nodes[0]?.kv.get("log") ?? "", clients);
   // ...and no committed entry may have been lost anywhere.
   for (const [index, entry] of cluster.checker.committed) {
     for (const id of cluster.ids) {
@@ -147,6 +253,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     terms: cluster.checker.leaders.size,
     committed: cluster.checker.committed.size,
     proposals,
+    requests: clients.reduce((a, c) => a + c.acked.length, 0),
+    retries: clients.reduce((a, c) => a + c.retries, 0),
     crashes,
     partitions,
     messages: cluster.messagesSent,
