@@ -125,9 +125,9 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
 
   // Every node must have reached an identical state machine...
   const nodes = cluster.upNodes();
-  const reference = JSON.stringify([...(nodes[0]?.kv ?? new Map())].sort());
+  const reference = JSON.stringify(nodes[0]?.kv.entries() ?? []);
   for (const n of nodes) {
-    if (JSON.stringify([...n.kv].sort()) !== reference) {
+    if (JSON.stringify(n.kv.entries()) !== reference) {
       throw new LivenessFailure(`node ${n.id} state machine diverged after convergence`);
     }
   }
