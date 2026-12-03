@@ -1,0 +1,121 @@
+/**
+ * Online checker for the safety properties in figure 3 of the Raft paper.
+ *
+ * The cluster feeds it every leader election, commit and apply as they happen,
+ * and periodically hands it every node's log. Any violation throws
+ * InvariantViolation immediately, so the failing seed points at the exact event.
+ */
+import type { Entry, NodeId } from "./raft.ts";
+
+export type Invariant =
+  | "ElectionSafety"
+  | "LogMatching"
+  | "LeaderCompleteness"
+  | "StateMachineSafety"
+  | "AppliedInOrder";
+
+export class InvariantViolation extends Error {
+  readonly invariant: Invariant;
+
+  constructor(invariant: Invariant, detail: string) {
+    super(`${invariant} violated: ${detail}`);
+    this.name = "InvariantViolation";
+    this.invariant = invariant;
+  }
+}
+
+export function sameEntry(a: Entry, b: Entry): boolean {
+  if (a.term !== b.term || a.command.kind !== b.command.kind) return false;
+  if (a.command.kind === "noop" || b.command.kind === "noop") return true;
+  return a.command.id === b.command.id && a.command.key === b.command.key && a.command.value === b.command.value;
+}
+
+function describe(e: Entry | undefined): string {
+  if (e === undefined) return "<missing>";
+  return e.command.kind === "noop" ? `noop@t${e.term}` : `set(${e.command.key}=${e.command.value})@t${e.term}`;
+}
+
+export class SafetyChecker {
+  /** term -> the one node that won it */
+  readonly leaders = new Map<number, NodeId>();
+  /** index -> the entry committed there (by anyone, ever) */
+  readonly committed = new Map<number, Entry>();
+  readonly #lastApplied = new Map<NodeId, number>();
+
+  /** A node (re)started with empty volatile state; it will re-apply from index 1. */
+  nodeStarted(node: NodeId): void {
+    this.#lastApplied.set(node, 0);
+  }
+
+  leaderElected(node: NodeId, term: number, log: readonly Entry[]): void {
+    const existing = this.leaders.get(term);
+    if (existing !== undefined && existing !== node) {
+      throw new InvariantViolation("ElectionSafety", `nodes ${existing} and ${node} both won term ${term}`);
+    }
+    this.leaders.set(term, node);
+    for (const [index, entry] of this.committed) {
+      const mine = log[index - 1];
+      if (mine === undefined || !sameEntry(mine, entry)) {
+        throw new InvariantViolation(
+          "LeaderCompleteness",
+          `node ${node} won term ${term} without committed index ${index} ` +
+            `(has ${describe(mine)}, committed ${describe(entry)})`,
+        );
+      }
+    }
+  }
+
+  entryCommitted(node: NodeId, index: number, entry: Entry): void {
+    const prior = this.committed.get(index);
+    if (prior === undefined) {
+      this.committed.set(index, entry);
+    } else if (!sameEntry(prior, entry)) {
+      throw new InvariantViolation(
+        "StateMachineSafety",
+        `node ${node} committed ${describe(entry)} at index ${index}, but ${describe(prior)} was already committed there`,
+      );
+    }
+  }
+
+  entryApplied(node: NodeId, index: number, entry: Entry): void {
+    const last = this.#lastApplied.get(node) ?? 0;
+    if (index !== last + 1) {
+      throw new InvariantViolation("AppliedInOrder", `node ${node} applied index ${index} after ${last}`);
+    }
+    this.#lastApplied.set(node, index);
+    const committed = this.committed.get(index);
+    if (committed === undefined || !sameEntry(committed, entry)) {
+      throw new InvariantViolation(
+        "StateMachineSafety",
+        `node ${node} applied ${describe(entry)} at index ${index}; committed entry is ${describe(committed)}`,
+      );
+    }
+  }
+
+  /**
+   * Log Matching: if two logs hold an entry with the same index and term, the
+   * logs are identical up to and including that index.
+   */
+  checkLogs(logs: ReadonlyMap<NodeId, readonly Entry[]>): void {
+    const ids = [...logs.keys()];
+    for (let x = 0; x < ids.length; x++) {
+      for (let y = x + 1; y < ids.length; y++) {
+        const a = logs.get(ids[x] as NodeId) as readonly Entry[];
+        const b = logs.get(ids[y] as NodeId) as readonly Entry[];
+        // Find the highest index where the terms agree; everything at or below
+        // it must then be identical (that also covers every lower agreeing index).
+        let top = Math.min(a.length, b.length);
+        while (top > 0 && a[top - 1]?.term !== b[top - 1]?.term) top--;
+        for (let i = 0; i < top; i++) {
+          if (!sameEntry(a[i] as Entry, b[i] as Entry)) {
+            throw new InvariantViolation(
+              "LogMatching",
+              `nodes ${ids[x]} and ${ids[y]} agree on term at index ${top} but differ at index ${i + 1} ` +
+                `(${describe(a[i])} vs ${describe(b[i])})`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
