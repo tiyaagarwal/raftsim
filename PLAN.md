@@ -22,10 +22,10 @@ each one checked by the simulator, with measured results in the README.
 
 - [x] Thu 12-03 core: simulator, PRNG, election, replication, commit rule,
       crash recovery, safety checker, chaos scenario, fuzz CLI, CI, README
-- [ ] Thu 12-03: client sessions for exactly-once writes
-  - [ ] state machine in its own module, `append` command whose duplicates are observable
-  - [ ] per-client sessions (client id + sequence number) deduplicated at apply time
-  - [ ] chaos clients retry with sessions; end-of-run exactly-once check
+- [x] Thu 12-03: client sessions for exactly-once writes
+  - [x] state machine in its own module, `append` command whose duplicates are observable
+  - [x] per-client sessions (client id + sequence number) deduplicated at apply time
+  - [x] chaos clients retry with sessions; end-of-run exactly-once check
 - [ ] Fri 12-04: linearizable reads
   - [ ] ReadIndex (section 6.4 of the Raft thesis): leader confirms leadership with a heartbeat round before serving
   - [ ] client history recording and a linearizability checker for the KV register model
@@ -45,6 +45,8 @@ each one checked by the simulator, with measured results in the README.
 
 ## Stretch
 
+- Session expiry, so the session table stays bounded (needs a deterministic
+  expiry rule driven by log entries, not local clocks)
 - Leader leases for reads without a round trip (with a bounded clock-drift model)
 - PreVote and CheckQuorum to stop a partitioned node disrupting the cluster
 - Leadership transfer (TimeoutNow)
