@@ -1,0 +1,27 @@
+{
+  "name": "raftsim",
+  "version": "0.1.0",
+  "description": "Raft consensus in TypeScript, verified by a deterministic fault-injection simulator",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc",
+    "fuzz": "node bin/fuzz.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [
+    "raft",
+    "consensus",
+    "distributed-systems",
+    "simulation",
+    "fuzzing"
+  ],
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3"
+  }
+}
