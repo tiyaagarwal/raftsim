@@ -17,6 +17,16 @@
  */
 import type { HistoryRecord, Operation } from "./history.ts";
 
+/** Distinct search states allowed per key before giving up (the problem is NP-complete). */
+export const DEFAULT_MAX_STATES = 1_000_000;
+
+export class SearchBudgetExceeded extends Error {
+  constructor(key: string, states: number) {
+    super(`linearizability of key ${key} is undecided after ${states} search states`);
+    this.name = "SearchBudgetExceeded";
+  }
+}
+
 export type CheckResult =
   | { readonly ok: true }
   | {
@@ -86,7 +96,7 @@ function relink(node: Node): void {
   if (node.next !== null) node.next.prev = node;
 }
 
-function checkKey(key: string, records: readonly HistoryRecord[]): CheckResult {
+function checkKey(key: string, records: readonly HistoryRecord[], maxStates: number): CheckResult {
   const head = eventList(records);
   let remaining = records.filter((r) => r.returned !== null).length;
   let state: Value;
@@ -107,6 +117,7 @@ function checkKey(key: string, records: readonly HistoryRecord[]): CheckResult {
         const mask = linearized | (1n << BigInt(at.id));
         const memo = `${mask.toString(36)}:${result.state === undefined ? "-" : `+${result.state}`}`;
         if (!seen.has(memo)) {
+          if (seen.size >= maxStates) throw new SearchBudgetExceeded(key, seen.size);
           seen.add(memo);
           stack.push({ call: at, previous: state });
           state = result.state;
@@ -144,7 +155,8 @@ function checkKey(key: string, records: readonly HistoryRecord[]): CheckResult {
   return { ok: true };
 }
 
-export function checkLinearizable(history: readonly HistoryRecord[]): CheckResult {
+/** Throws SearchBudgetExceeded rather than guess when a history is too tangled to decide. */
+export function checkLinearizable(history: readonly HistoryRecord[], maxStates = DEFAULT_MAX_STATES): CheckResult {
   const byKey = new Map<string, HistoryRecord[]>();
   for (const record of history) {
     // A read that never returned constrains nothing.
@@ -154,7 +166,7 @@ export function checkLinearizable(history: readonly HistoryRecord[]): CheckResul
     else list.push(record);
   }
   for (const [key, records] of byKey) {
-    const result = checkKey(key, records);
+    const result = checkKey(key, records, maxStates);
     if (!result.ok) return result;
   }
   return { ok: true };
