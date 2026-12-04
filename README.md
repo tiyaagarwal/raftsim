@@ -4,14 +4,17 @@
 
 An implementation of the [Raft consensus algorithm](https://raft.github.io/raft.pdf) in TypeScript, tested by a **deterministic fault-injection simulator** in the style of FoundationDB's and TigerBeetle's simulation testing.
 
-Every run is driven by one seed. The simulator controls the clock, the network and the timers, so a failure found on seed `6925` replays exactly, event for event, with `--seed 6925 --trace`.
+Every run is driven by one seed. The simulator controls the clock, the network and the timers, so a failure found on seed `84` replays exactly, event for event, with `--seed 84 --trace`.
 
 ```
 $ npm run fuzz -- --seeds 10000
-10000 seeds in 22.2s: 10000 passed, 0 failed
-  totals: 77284 leader terms, 1172154 committed entries, 62140 crashes, 57830 partitions, 37188834 messages
-  clients: 470550 requests acknowledged exactly once, 160708 retried proposals
+10000 seeds in 26.9s: 10000 passed, 0 failed
+  totals: 77152 leader terms, 1389264 committed entries, 62149 crashes, 57870 partitions, 41194910 messages
+  clients: 470473 requests acknowledged exactly once, 215278 retried proposals
+  linearizability: 925855 client operations checked, including 273365 reads
 ```
+
+(Measured on an Apple Silicon Mac with Node 24.)
 
 There are no runtime dependencies. It runs on Node's built-in TypeScript type stripping and its test runner.
 
@@ -25,6 +28,8 @@ There are no runtime dependencies. It runs on Node's built-in TypeScript type st
 - A key-value state machine ([`src/kv.ts`](src/kv.ts)) applied strictly in log order
 
 **Exactly-once client requests** ([`src/kv.ts`](src/kv.ts)). A client that times out can't tell a lost write from a slow one, so it retries, and both copies can end up committed. Each request carries a client id and a sequence number. The state machine remembers the highest number it has applied per client and skips anything at or below it (section 6.3 of the Raft thesis). The session table is replicated state, so every replica, including any future leader, skips the same duplicates. The chaos clients use `append`, not `set`, because a double-applied append changes the stored value and a double-applied set doesn't.
+
+**Linearizable reads** ([`src/raft.ts`](src/raft.ts)). Reading the leader's local state isn't safe: a leader cut off by a partition doesn't know it has been replaced, and will happily return old data. `read()` implements ReadIndex (section 6.4 of the Raft thesis). The leader waits until it has committed an entry of its own term, starts a heartbeat round, and answers only after a majority has echoed that round (or a later one). Nothing is written to the log. Rounds are numbered, so a delayed or duplicated reply to an older heartbeat can't confirm a newer read.
 
 **Simulator** ([`src/sim.ts`](src/sim.ts), [`src/cluster.ts`](src/cluster.ts))
 - A discrete-event scheduler on a binary heap, with FIFO tie-breaking for determinism
@@ -41,33 +46,46 @@ There are no runtime dependencies. It runs on Node's built-in TypeScript type st
 | Log Matching: same index and term means an identical prefix | every 50 messages, plus each step |
 | Applied in order: no gaps, no repeats per node incarnation | every apply |
 | Exactly once: every acknowledged client request is applied once, in issue order | end of each chaos run |
+| Linearizability: client-observed reads and writes have a legal real-time order | end of each chaos run |
 
-**Chaos scenario** ([`src/chaos.ts`](src/chaos.ts)). This mixes client writes, session clients that keep re-proposing their outstanding request until it's applied, crashes (biased toward the leader), restarts, random partitions and healing over a lossy network. After the faulty phase it heals everything, then checks **liveness**: a leader is elected, a final write commits, every node converges on an identical state machine, and no committed entry is missing from any log.
+**Linearizability checker** ([`src/linearizability.ts`](src/linearizability.ts), [`src/history.ts`](src/history.ts)). The invariants above look inside the nodes. This check looks only at what clients saw: when each operation started, when it returned and what it returned. It is a Wing & Gong search with Lowe's memoisation (the approach behind Knossos and Porcupine), run separately for each key. An operation that never got a response may have taken effect at any later point, or never. The tests compare it with a brute-force implementation of the definition on 20,000 random histories.
+
+**Chaos scenario** ([`src/chaos.ts`](src/chaos.ts), [`src/clients.ts`](src/clients.ts)). This mixes client writes, session clients that keep re-proposing their outstanding request until it's applied, reading clients that may contact any node claiming to be leader, crashes (biased toward the leader), restarts, random partitions and healing over a lossy network. After the faulty phase it heals everything, then checks **liveness**: a leader is elected, a final write commits, every node converges on an identical state machine, and no committed entry is missing from any log.
 
 ## It catches real bugs
 
 `RaftConfig.unsafeCommitPreviousTerms` reintroduces the classic bug from figure 8 of the Raft paper: a leader commits an old-term entry because it sees it on a majority of nodes. The fuzzer finds it:
 
 ```
-$ node bin/fuzz.ts --seed 6925 --unsafe
-seed 6925: FAIL LeaderCompleteness violated: node 5 won term 19 without committed index 73
-           (has append(log+=c1.14;)@t13, committed append(log+=c2.13;)@t10)
+$ node bin/fuzz.ts --seed 84 --unsafe
+seed 84: FAIL LeaderCompleteness violated: node 4 won term 47 without committed index 141
+         (has append(log+=c1.8;)@t43, committed set(r1=q2=5)@t32)
 ```
 
-An entry from term 10 was treated as committed. A node that never had it, but whose entry at that index came from a newer term (13), then won an election, so the "committed" write would have been overwritten. It's a rare interleaving: none of seeds 1 to 3000 hit it, and the first eight hits after that were seeds 5650, 6925, 7976, 8187, 8495, 8570, 11064 and 15635. With the correct rule, the same seed passes. Both outcomes are covered in [`test/chaos.test.ts`](test/chaos.test.ts).
+An entry from term 32 was treated as committed. A node that never had it, but whose entry at that index came from a newer term (43), then won an election, so the "committed" write would have been overwritten. It's a rare interleaving: 8 of seeds 1 to 10,000 hit it (84, 635, 868, 2425, 4135, 7268, 8901, 9189). With the correct rule, the same seed passes. Both outcomes are covered in [`test/chaos.test.ts`](test/chaos.test.ts).
+
+`--unsafe-reads` lets a leader answer reads without the heartbeat round. Stale reads are far more common than the figure-8 bug (2,203 of seeds 1 to 10,000), and the linearizability checker reports them:
+
+```
+$ node bin/fuzz.ts --seed 11 --unsafe-reads
+seed 11: FAIL Linearizability violated: key r1: no valid order includes get(r1) -> q1=5 by q1
+         after 15 linearized operations
+```
 
 `--no-sessions` keeps the client retries but drops the session tag. The exactly-once check fails at once:
 
 ```
 $ node bin/fuzz.ts --seeds 3 --no-sessions
-seed 1: FAIL ExactlyOnce violated: request c1.2; was applied 13 times
-seed 2: FAIL ExactlyOnce violated: request c3.20; was applied 2 times
-seed 3: FAIL ExactlyOnce violated: request c3.3; was applied 3 times
+seed 1: FAIL ExactlyOnce violated: request c2.9; was applied 7 times
+seed 2: FAIL ExactlyOnce violated: request c2.19; was applied 3 times
+seed 3: FAIL ExactlyOnce violated: request c1.3; was applied 3 times
 ```
 
-Building the simulator also caught two subtle issues during development. Both were in client code, not the protocol:
+Building the simulator also caught some subtle issues during development, in the harness and checker rather than the replication protocol:
 - A write accepted by a leader that has been deposed, but doesn't know it yet, is legitimately discarded. Clients must retry against the new leader instead of assuming acceptance means durability.
 - Test helpers that share global state across runs break determinism checks. The determinism test compares full traces and logs, so it flags this.
+- ReadIndex depends on the new leader's no-op. In the unsafe commit mode, which drops it, reads stalled forever after the last election and showed up as liveness failures.
+- Letting the readers read the append-only key made the linearizability search exponential and ran the process out of memory. A value that records the order of concurrent appends forces the search to backtrack over every ordering. Readers now use register keys, and the search has a state budget that fails loudly.
 
 ## Usage
 
@@ -78,7 +96,8 @@ npm install          # dev dependencies only: typescript, @types/node
 npm test             # unit, integration and 300+ seed chaos tests
 npm run typecheck
 npm run fuzz -- --seeds 5000 --from 1          # broad search
-npm run fuzz -- --seed 6925 --unsafe --trace   # replay one run with an event trace
+npm run fuzz -- --seed 84 --unsafe --trace     # replay one run with an event trace
+npm run fuzz -- --readers 6 --unsafe-reads     # reads without the leadership check
 npm run fuzz -- --clients 8 --no-sessions      # show what retries do without sessions
 npm run fuzz -- --size 7 --ticks 50000         # bigger cluster, longer runs
 ```
@@ -91,6 +110,11 @@ import { Cluster } from "./src/cluster.ts";
 const c = new Cluster({ size: 5, seed: 42, network: { dropRate: 0.1 } });
 c.runUntil(() => c.leader() !== null, 5_000);
 c.propose({ kind: "set", key: "x", value: "1", id: "req-1" });
+c.runFor(500);
+c.leader()?.read((result) => {
+  if (result.ok) console.log(c.leader()?.kv.get("x")); // "1"
+});
+c.runFor(500); // the read is answered once a heartbeat round completes
 c.partition([1, 2], [3, 4, 5]);
 c.runFor(2_000);
 c.heal();
@@ -105,7 +129,14 @@ c.heal();
 
 ## Not implemented (yet)
 
-Log compaction and snapshots, membership changes, and linearizable reads (ReadIndex or leases). They're planned for this week; see [PLAN.md](PLAN.md). Sessions are never expired, so the session table grows with the number of distinct clients.
+Log compaction and snapshots, and membership changes. They're planned for this week; see [PLAN.md](PLAN.md).
+
+## Limitations
+
+- Every `read()` starts its own heartbeat round. A production system would batch reads that arrive together.
+- Followers don't serve reads.
+- Checking linearizability is NP-complete. It's fast on the register histories the chaos runs produce, but on adversarial histories the checker gives up after a million search states per key and says so.
+- Sessions are never expired, so the session table grows with the number of distinct clients.
 
 ## License
 
