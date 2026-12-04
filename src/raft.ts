@@ -71,6 +71,8 @@ export interface AppendEntries {
   readonly prevLogTerm: number;
   readonly entries: readonly Entry[];
   readonly leaderCommit: number;
+  /** Latest read round the leader has started; the follower echoes it back. */
+  readonly readRound: number;
 }
 
 export interface AppendEntriesReply {
@@ -82,6 +84,8 @@ export interface AppendEntriesReply {
   readonly matchIndex: number;
   /** On failure: index the leader should retry from (fast log backtracking). */
   readonly hint: number;
+  /** Copied from the request, so the leader knows which reads this reply confirms. */
+  readonly readRound: number;
 }
 
 export type Message = RequestVote | RequestVoteReply | AppendEntries | AppendEntriesReply;
@@ -109,6 +113,13 @@ export interface RaftConfig {
    * catches this class of bug.
    */
   readonly unsafeCommitPreviousTerms: boolean;
+  /**
+   * DELIBERATELY UNSAFE. Lets a leader answer reads from its local state
+   * without confirming that it still leads, so a deposed leader that has not
+   * heard the news returns stale data. Exists only so the linearizability
+   * checker can be shown to catch it.
+   */
+  readonly unsafeLocalReads: boolean;
 }
 
 export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
@@ -117,6 +128,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   heartbeatInterval: 50,
   maxBatch: 64,
   unsafeCommitPreviousTerms: false,
+  unsafeLocalReads: false,
 });
 
 export type Role = "follower" | "candidate" | "leader";
@@ -124,6 +136,22 @@ export type Role = "follower" | "candidate" | "leader";
 export type ProposeResult =
   | { readonly ok: true; readonly index: number; readonly term: number }
   | { readonly ok: false; readonly leaderHint: NodeId | null };
+
+/**
+ * Outcome of a read request. On success the node's state machine may be read
+ * synchronously, inside the callback, and the result is linearizable.
+ */
+export type ReadResult =
+  | { readonly ok: true; readonly readIndex: number }
+  | { readonly ok: false; readonly leaderHint: NodeId | null };
+
+export type ReadCallback = (result: ReadResult) => void;
+
+interface PendingRead {
+  /** Leadership is confirmed once a majority has echoed this round or a later one. */
+  readonly round: number;
+  readonly done: ReadCallback;
+}
 
 export class RaftNode {
   readonly id: NodeId;
@@ -139,6 +167,10 @@ export class RaftNode {
   #commitIndex = 0;
   #lastApplied = 0;
   #votes = new Set<NodeId>();
+  #readRound = 0;
+  #pendingReads: PendingRead[] = [];
+  /** peer -> highest read round it has echoed in the current term */
+  readonly #ackedRound = new Map<NodeId, number>();
   readonly #nextIndex = new Map<NodeId, number>();
   readonly #matchIndex = new Map<NodeId, number>();
   #electionTimer: Cancel | null = null;
@@ -194,6 +226,8 @@ export class RaftNode {
     this.#heartbeatTimer?.();
     this.#electionTimer = null;
     this.#heartbeatTimer = null;
+    // A crashed node answers nobody: its clients are left to time out.
+    this.#pendingReads = [];
   }
 
   // ---- client interface ----------------------------------------------------
@@ -206,6 +240,21 @@ export class RaftNode {
     for (const peer of this.#peers) this.#sendAppend(peer);
     this.#advanceCommit();
     return { ok: true, index, term };
+  }
+
+  /**
+   * Linearizable read without writing to the log: ReadIndex, section 6.4 of
+   * the Raft thesis. The leader notes its commit index, proves with a round of
+   * heartbeats that no newer leader had replaced it when the read arrived, and
+   * answers once that index is applied. `done` is called exactly once, unless
+   * the node crashes first.
+   */
+  read(done: ReadCallback): void {
+    if (this.#stopped || this.#role !== "leader") return done({ ok: false, leaderHint: this.#leaderId });
+    if (this.#config.unsafeLocalReads) return done({ ok: true, readIndex: this.#commitIndex });
+    this.#pendingReads.push({ round: ++this.#readRound, done });
+    this.#broadcastAppend();
+    this.#serveReads(); // a single-node cluster needs no replies
   }
 
   // ---- message handling ----------------------------------------------------
@@ -257,6 +306,7 @@ export class RaftNode {
         success: false,
         matchIndex: 0,
         hint,
+        readRound: m.readRound,
       });
 
     if (m.term < s.currentTerm) return reject(0);
@@ -303,11 +353,14 @@ export class RaftNode {
       success: true,
       matchIndex,
       hint: 0,
+      readRound: m.readRound,
     });
   }
 
   #onAppendEntriesReply(m: AppendEntriesReply): void {
     if (this.#role !== "leader" || m.term !== this.#state.currentTerm) return;
+    // Any reply in this term, even a log mismatch, accepts us as leader.
+    this.#ackedRound.set(m.from, Math.max(m.readRound, this.#ackedRound.get(m.from) ?? 0));
     const match = this.#matchIndex.get(m.from) ?? 0;
     const next = this.#nextIndex.get(m.from) ?? this.lastLogIndex + 1;
     if (m.success) {
@@ -317,12 +370,13 @@ export class RaftNode {
         this.#advanceCommit();
       }
       if ((this.#nextIndex.get(m.from) ?? 0) <= this.lastLogIndex) this.#sendAppend(m.from);
-      return;
+      return this.#serveReads();
     }
     // Rejected: back off, but never below what the follower is known to hold.
     const backedOff = Math.max(match + 1, Math.min(next - 1, m.hint > 0 ? m.hint : next - 1), 1);
     this.#nextIndex.set(m.from, backedOff);
     this.#sendAppend(m.from);
+    this.#serveReads();
   }
 
   // ---- role transitions ----------------------------------------------------
@@ -359,6 +413,7 @@ export class RaftNode {
       this.#heartbeatTimer = null;
     }
     if (this.#electionTimer === null) this.#resetElectionTimer();
+    if (wasLeader) this.#failReads();
   }
 
   #becomeLeader(): void {
@@ -369,6 +424,7 @@ export class RaftNode {
     for (const peer of this.#peers) {
       this.#nextIndex.set(peer, this.lastLogIndex + 1);
       this.#matchIndex.set(peer, 0);
+      this.#ackedRound.set(peer, 0);
     }
     // A no-op in the new term lets the leader commit entries left over from
     // earlier terms (it may only count replicas of current-term entries).
@@ -403,6 +459,7 @@ export class RaftNode {
       prevLogTerm: this.#termAt(prevLogIndex),
       entries: this.#state.log.slice(prevLogIndex, prevLogIndex + this.#config.maxBatch),
       leaderCommit: this.#commitIndex,
+      readRound: this.#readRound,
     });
   }
 
@@ -431,6 +488,36 @@ export class RaftNode {
       this.kv.apply(entry.command);
       this.#host.onApply?.(this.id, this.#lastApplied, entry);
     }
+  }
+
+  // ---- linearizable reads --------------------------------------------------
+
+  /** Answer every pending read whose leadership round a majority has confirmed. */
+  #serveReads(): void {
+    if (this.#role !== "leader" || this.#pendingReads.length === 0) return;
+    // Until something from this term commits, the commit index may lag behind
+    // writes that a previous leader already acknowledged.
+    if (this.#termAt(this.#commitIndex) !== this.#state.currentTerm) return;
+    const ready: PendingRead[] = [];
+    // Rounds only grow along the queue, so confirmed reads form a prefix.
+    while (this.#pendingReads.length > 0 && this.#roundConfirmed((this.#pendingReads[0] as PendingRead).round)) {
+      ready.push(this.#pendingReads.shift() as PendingRead);
+    }
+    // Commit and apply happen together, so the state machine is already at the read index.
+    const readIndex = this.#commitIndex;
+    for (const r of ready) r.done({ ok: true, readIndex });
+  }
+
+  #roundConfirmed(round: number): boolean {
+    let acks = 1; // self
+    for (const peer of this.#peers) if ((this.#ackedRound.get(peer) ?? 0) >= round) acks++;
+    return acks >= this.#majority();
+  }
+
+  #failReads(): void {
+    const failed = this.#pendingReads;
+    this.#pendingReads = [];
+    for (const r of failed) r.done({ ok: false, leaderHint: this.#leaderId });
   }
 
   // ---- helpers -------------------------------------------------------------
