@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { History, type Operation } from "../src/history.ts";
+import { History, type HistoryRecord, type Operation } from "../src/history.ts";
 import { checkLinearizable } from "../src/linearizability.ts";
+import { Rng } from "../src/rng.ts";
 
 const set = (value: string, key = "x"): Operation => ({ kind: "set", key, value });
 const append = (value: string): Operation => ({ kind: "append", key: "x", value });
@@ -109,5 +110,54 @@ describe("checkLinearizable", () => {
       h.invoke("c", get)(value);
     }
     assert.ok(checkLinearizable(h.records).ok);
+  });
+});
+
+/** The definition, applied literally: try every legal ordering. Exponential, so only for tiny histories. */
+function bruteForce(records: readonly HistoryRecord[]): boolean {
+  const go = (left: readonly HistoryRecord[], state: string | undefined): boolean => {
+    if (left.every((r) => r.returned === null)) return true;
+    return left.some((r) => {
+      if (left.some((other) => other.returned !== null && other.returned < r.invoked)) return false;
+      if (r.op.kind === "get" && r.returned !== null && r.output !== state) return false;
+      const next = r.op.kind === "get" ? state : r.op.kind === "set" ? r.op.value : (state ?? "") + r.op.value;
+      return go(left.filter((o) => o !== r), next);
+    });
+  };
+  return go(records.filter((r) => r.op.kind !== "get" || r.returned !== null), undefined);
+}
+
+/** A random single-key history with overlapping operations and arbitrary read results. */
+function randomHistory(seed: number): HistoryRecord[] {
+  const rng = new Rng(seed);
+  const h = new History();
+  const open: { done: (output?: string) => void; isRead: boolean }[] = [];
+  const outputs = [undefined, "a", "b", "ab", "ba"];
+  let started = 0;
+  const total = rng.int(1, 7);
+  while (started < total || (open.length > 0 && rng.chance(0.85))) {
+    if (started < total && (open.length === 0 || rng.chance(0.5))) {
+      const op = rng.pick<Operation>([get, set("a"), set("b"), append("a"), append("b")]);
+      open.push({ done: h.invoke(`c${started++}`, op), isRead: op.kind === "get" });
+    } else {
+      const [finished] = open.splice(rng.int(0, open.length), 1);
+      finished?.done(finished.isRead ? rng.pick(outputs) : undefined);
+    }
+  }
+  return h.records;
+}
+
+describe("checkLinearizable against brute force", () => {
+  it("agrees on 20000 random histories", () => {
+    let accepted = 0;
+    const cases = 20_000;
+    for (let seed = 1; seed <= cases; seed++) {
+      const records = randomHistory(seed);
+      const expected = bruteForce(records);
+      assert.equal(checkLinearizable(records).ok, expected, `seed ${seed}: ${JSON.stringify(records)}`);
+      if (expected) accepted++;
+    }
+    // Guard against a generator that only produces one kind of answer.
+    assert.ok(accepted > cases / 5 && accepted < (cases * 4) / 5, `${accepted} of ${cases} linearizable`);
   });
 });
