@@ -26,10 +26,10 @@ each one checked by the simulator, with measured results in the README.
   - [x] state machine in its own module, `append` command whose duplicates are observable
   - [x] per-client sessions (client id + sequence number) deduplicated at apply time
   - [x] chaos clients retry with sessions; end-of-run exactly-once check
-- [ ] Fri 12-04: linearizable reads
-  - [ ] ReadIndex (section 6.4 of the Raft thesis): leader confirms leadership with a heartbeat round before serving
-  - [ ] client history recording and a linearizability checker for the KV register model
-  - [ ] chaos runs reads; checker validates the whole history per seed
+- [x] Fri 12-04: linearizable reads
+  - [x] ReadIndex (section 6.4 of the Raft thesis): leader confirms leadership with a heartbeat round before serving
+  - [x] client history recording and a linearizability checker for the KV register model
+  - [x] chaos runs reads; checker validates the whole history per seed
 - [ ] Sat 12-05: log compaction and snapshots
   - [ ] log with an offset (`snapshotIndex`/`snapshotTerm`), all index math through it
   - [ ] state-machine snapshot including the session table
@@ -45,6 +45,7 @@ each one checked by the simulator, with measured results in the README.
 
 ## Stretch
 
+- Batch concurrent reads into one heartbeat round
 - Session expiry, so the session table stays bounded (needs a deterministic
   expiry rule driven by log entries, not local clocks)
 - Leader leases for reads without a round trip (with a bounded clock-drift model)
