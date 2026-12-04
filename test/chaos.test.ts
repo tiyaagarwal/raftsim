@@ -62,14 +62,14 @@ describe("chaos", () => {
   });
 
   it("catches the figure-8 bug when previous-term commits are allowed", () => {
-    // Seed 6925 is a known reproduction: an entry from term 10 is "committed" by
-    // replica count, then a node holding a conflicting term-13 entry wins term 19.
+    // Seed 84 is a known reproduction: an entry from term 32 is "committed" by
+    // replica count, then a node holding a conflicting term-43 entry wins term 47.
     assert.throws(
-      () => runChaos({ seed: 6925, raft: { unsafeCommitPreviousTerms: true } }),
+      () => runChaos({ seed: 84, raft: { unsafeCommitPreviousTerms: true } }),
       (e: unknown) => e instanceof InvariantViolation && e.invariant === "LeaderCompleteness",
     );
     // The same schedule is safe with the real commit rule.
-    assert.doesNotThrow(() => runChaos({ seed: 6925 }));
+    assert.doesNotThrow(() => runChaos({ seed: 84 }));
   });
 });
 
@@ -89,5 +89,25 @@ describe("client sessions", () => {
       () => runChaos({ seed: 1, unsafeNoSessions: true }),
       (e: unknown) => e instanceof InvariantViolation && e.invariant === "ExactlyOnce",
     );
+  });
+});
+
+describe("reads under chaos", () => {
+  it("stay linearizable with ReadIndex while leaders crash and partitions form", () => {
+    let reads = 0;
+    for (let seed = 1; seed <= 100; seed++) {
+      const r = runChaos({ seed, readers: 4 });
+      assert.ok(r.operations > r.reads, "history should hold writes as well as reads");
+      reads += r.reads;
+    }
+    assert.ok(reads > 1_000, `only ${reads} reads were answered`);
+  });
+
+  it("without the leadership check, a stale read is caught as non-linearizable", () => {
+    assert.throws(
+      () => runChaos({ seed: 11, raft: { unsafeLocalReads: true } }),
+      (e: unknown) => e instanceof InvariantViolation && e.invariant === "Linearizability",
+    );
+    assert.doesNotThrow(() => runChaos({ seed: 11 }));
   });
 });

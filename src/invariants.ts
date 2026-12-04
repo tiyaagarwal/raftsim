@@ -13,7 +13,8 @@ export type Invariant =
   | "LeaderCompleteness"
   | "StateMachineSafety"
   | "AppliedInOrder"
-  | "ExactlyOnce";
+  | "ExactlyOnce"
+  | "Linearizability";
 
 export class InvariantViolation extends Error {
   readonly invariant: Invariant;

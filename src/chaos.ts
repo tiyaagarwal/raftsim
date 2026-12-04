@@ -2,13 +2,17 @@
  * Randomised fault-injection scenario. One seed fully determines a run:
  * client load, crashes, restarts, partitions, and network misbehaviour.
  *
- * Safety is checked continuously while faults are active. Liveness is checked
- * at the end: once every node is back and the network is healed, the cluster
- * must elect a leader, commit a final write, and converge on one state.
+ * Safety is checked continuously while faults are active. At the end, once
+ * every node is back and the network is healed, the cluster must elect a
+ * leader, commit a final write, and converge on one state, and everything the
+ * clients observed along the way must be linearizable.
  */
+import { AppendClient, RegisterClient } from "./clients.ts";
 import { Cluster, type NetworkConfig } from "./cluster.ts";
+import { History } from "./history.ts";
 import { InvariantViolation, sameEntry } from "./invariants.ts";
-import type { Command, NodeId, RaftConfig } from "./raft.ts";
+import { checkLinearizable } from "./linearizability.ts";
+import type { NodeId, RaftConfig } from "./raft.ts";
 import { Rng } from "./rng.ts";
 
 export interface ChaosOptions {
@@ -20,6 +24,8 @@ export interface ChaosOptions {
   readonly raft?: Partial<RaftConfig>;
   /** Clients issuing session-tagged appends, one outstanding request each. */
   readonly clients?: number;
+  /** Clients reading (via ReadIndex) and overwriting shared keys. */
+  readonly readers?: number;
   /**
    * DELIBERATELY UNSAFE. Clients still retry but send no session, so the
    * state machine cannot recognise duplicates. Exists so tests can show the
@@ -38,6 +44,9 @@ export interface ChaosReport {
   /** Session requests acknowledged, and re-proposals the clients made for them. */
   readonly requests: number;
   readonly retries: number;
+  /** Reads answered, and operations in the history checked for linearizability. */
+  readonly reads: number;
+  readonly operations: number;
   readonly crashes: number;
   readonly partitions: number;
   readonly messages: number;
@@ -58,67 +67,10 @@ export const DEFAULT_CHAOS_NETWORK: Partial<NetworkConfig> = Object.freeze({
 });
 
 /**
- * A client with at most one outstanding request. It re-proposes the request
- * every time it is polled until the current leader has applied it, which is
- * how a real client behaves when it cannot tell a lost write from a slow one.
- */
-class SessionClient {
-  readonly name: string;
-  readonly #withSession: boolean;
-  #seq = 0;
-  #pending: Exclude<Command, { kind: "noop" }> | null = null;
-  #proposed = false;
-  /** Every token this client was told succeeded, in order. */
-  readonly acked: string[] = [];
-  retries = 0;
-
-  constructor(name: string, withSession: boolean) {
-    this.name = name;
-    this.#withSession = withSession;
-  }
-
-  get idle(): boolean {
-    return this.#pending === null;
-  }
-
-  issue(): void {
-    if (this.#pending !== null) throw new Error("client already has a request outstanding");
-    const seq = ++this.#seq;
-    const token = `${this.name}.${seq};`;
-    this.#pending = {
-      kind: "append",
-      key: "log",
-      value: token,
-      id: `${this.name}-${seq}`,
-      ...(this.#withSession && { session: { client: this.name, seq } }),
-    };
-    this.#proposed = false;
-  }
-
-  poll(cluster: Cluster): void {
-    const cmd = this.#pending;
-    if (cmd === null) return;
-    const leader = cluster.leader();
-    if (leader === null) return;
-    // Acknowledge once the request is applied on the leader the client reached.
-    const applied = leader.log.findIndex((e) => e.command.kind !== "noop" && e.command.id === cmd.id);
-    if (applied >= 0 && applied < leader.lastApplied) {
-      this.acked.push(cmd.value);
-      this.#pending = null;
-      return;
-    }
-    if (leader.propose(cmd).ok) {
-      if (this.#proposed) this.retries++;
-      this.#proposed = true;
-    }
-  }
-}
-
-/**
  * Every acknowledged request must be in the final state exactly once, and
  * each client's requests must appear in the order it issued them.
  */
-function checkExactlyOnce(value: string, clients: readonly SessionClient[]): void {
+function checkExactlyOnce(value: string, clients: readonly AppendClient[]): void {
   const tokens = value.split(";").filter((t) => t !== "").map((t) => `${t};`);
   const seen = new Map<string, number>();
   for (const t of tokens) seen.set(t, (seen.get(t) ?? 0) + 1);
@@ -134,6 +86,18 @@ function checkExactlyOnce(value: string, clients: readonly SessionClient[]): voi
       throw new InvariantViolation("ExactlyOnce", `client ${c.name} requests applied out of order`);
     }
   }
+}
+
+function checkHistory(history: History): void {
+  const result = checkLinearizable(history.records);
+  if (result.ok) return;
+  const { client, op, output } = result.stuckOn;
+  const what = op.kind === "get" ? `get(${op.key}) -> ${output ?? "<absent>"}` : `${op.kind}(${op.key}, ${op.value})`;
+  throw new InvariantViolation(
+    "Linearizability",
+    `key ${result.key}: no valid order includes ${what} by ${client} ` +
+      `after ${result.longestPrefix.length} linearized operations`,
+  );
 }
 
 export function runChaos(opts: ChaosOptions): ChaosReport {
@@ -154,10 +118,14 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   let partitions = 0;
   let writeId = 0;
   const clientRng = new Rng(opts.seed * 104_729 + 3);
-  const clients = Array.from(
-    { length: opts.clients ?? 3 },
-    (_, i) => new SessionClient(`c${i + 1}`, opts.unsafeNoSessions !== true),
+  const history = new History();
+  const withSession = opts.unsafeNoSessions !== true;
+  const appenders = Array.from({ length: opts.clients ?? 3 }, (_, i) => new AppendClient(`c${i + 1}`, history, withSession));
+  const readers = Array.from(
+    { length: opts.readers ?? 3 },
+    (_, i) => new RegisterClient(`q${i + 1}`, history, withSession, clientRng),
   );
+  const clients = [...appenders, ...readers];
   const pollClients = (): void => {
     for (const c of clients) {
       c.poll(cluster);
@@ -210,7 +178,9 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     // A write accepted by a leader that is then deposed may be discarded
     // (it was never committed), so a client must retry against the new leader.
     const inLog = leader.log.some((e) => e.command.kind === "set" && e.command.id === finalId);
-    if (!inLog) {
+    // A leader also needs an entry of its own term before it can commit or
+    // serve reads; the unsafe commit mode appends no no-op, so write again.
+    if (!inLog || leader.log.at(-1)?.term !== leader.term) {
       leader.propose({ kind: "set", key: "final", value: finalId, id: finalId });
       return false;
     }
@@ -236,7 +206,9 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     }
   }
   // ...every client request took effect exactly once...
-  checkExactlyOnce(nodes[0]?.kv.get("log") ?? "", clients);
+  checkExactlyOnce(nodes[0]?.kv.get("log") ?? "", appenders);
+  // ...everything clients saw has a consistent real-time order...
+  checkHistory(history);
   // ...and no committed entry may have been lost anywhere.
   for (const [index, entry] of cluster.checker.committed) {
     for (const id of cluster.ids) {
@@ -253,8 +225,10 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     terms: cluster.checker.leaders.size,
     committed: cluster.checker.committed.size,
     proposals,
-    requests: clients.reduce((a, c) => a + c.acked.length, 0),
+    requests: appenders.reduce((a, c) => a + c.acked.length, 0),
     retries: clients.reduce((a, c) => a + c.retries, 0),
+    reads: readers.reduce((a, c) => a + c.reads, 0),
+    operations: history.records.length,
     crashes,
     partitions,
     messages: cluster.messagesSent,
