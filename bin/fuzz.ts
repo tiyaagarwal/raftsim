@@ -7,6 +7,7 @@
  *   node bin/fuzz.ts --seed 1234 --trace     # replay one seed with an event trace
  *   node bin/fuzz.ts --unsafe                # enable the figure-8 bug and watch it get caught
  *   node bin/fuzz.ts --no-sessions           # clients retry without sessions; duplicates get caught
+ *   node bin/fuzz.ts --unsafe-reads          # reads skip the leadership check; stale ones get caught
  */
 import { parseArgs } from "node:util";
 import { runChaos, type ChaosReport } from "../src/chaos.ts";
@@ -20,6 +21,8 @@ const { values } = parseArgs({
     ticks: { type: "string", default: "20000" },
     unsafe: { type: "boolean", default: false },
     "no-sessions": { type: "boolean", default: false },
+    "unsafe-reads": { type: "boolean", default: false },
+    readers: { type: "string", default: "3" },
     clients: { type: "string", default: "3" },
     trace: { type: "boolean", default: false },
     "stop-on-failure": { type: "boolean", default: false },
@@ -43,6 +46,9 @@ const size = int("size", values.size);
 const ticks = int("ticks", values.ticks);
 const clients = int("clients", values.clients);
 
+const readers = int("readers", values.readers);
+const unsafeFlags = (["unsafe", "unsafe-reads", "no-sessions"] as const).filter((f) => values[f]);
+
 const started = performance.now();
 const failures: { seed: number; error: string }[] = [];
 const reports: ChaosReport[] = [];
@@ -55,8 +61,9 @@ for (const seed of seeds) {
         size,
         ticks,
         clients,
+        readers,
         ...(values["no-sessions"] && { unsafeNoSessions: true }),
-        ...(values.unsafe && { raft: { unsafeCommitPreviousTerms: true } }),
+        raft: { unsafeCommitPreviousTerms: values.unsafe, unsafeLocalReads: values["unsafe-reads"] },
         ...(values.trace && { trace: (line: string) => console.log(line) }),
       }),
     );
@@ -81,8 +88,12 @@ if (reports.length > 0) {
   console.log(
     `  clients: ${sum((r) => r.requests)} requests acknowledged exactly once, ${sum((r) => r.retries)} retried proposals`,
   );
+  console.log(
+    `  linearizability: ${sum((r) => r.operations)} client operations checked, including ${sum((r) => r.reads)} reads`,
+  );
 }
 if (failures.length > 0) {
-  console.log(`  replay with: node bin/fuzz.ts --seed ${failures[0]?.seed}${values.unsafe ? " --unsafe" : ""}${values["no-sessions"] ? " --no-sessions" : ""} --trace`);
+  const flags = unsafeFlags.map((f) => ` --${f}`).join("");
+  console.log(`  replay with: node bin/fuzz.ts --seed ${failures[0]?.seed}${flags} --trace`);
   process.exitCode = 1;
 }
