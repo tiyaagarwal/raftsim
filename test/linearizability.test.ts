@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { History, type HistoryRecord, type Operation } from "../src/history.ts";
-import { checkLinearizable } from "../src/linearizability.ts";
+import { checkLinearizable, SearchBudgetExceeded } from "../src/linearizability.ts";
 import { Rng } from "../src/rng.ts";
 
 const set = (value: string, key = "x"): Operation => ({ kind: "set", key, value });
@@ -96,6 +96,16 @@ describe("checkLinearizable", () => {
     const done = new History().invoke("a", get);
     done("1");
     assert.throws(() => done("2"), /twice/);
+  });
+
+  it("gives up loudly instead of guessing when the search budget runs out", () => {
+    const h = new History();
+    // Concurrent appends that no read pins down until the very end, where nothing fits.
+    const open = Array.from({ length: 8 }, (_, i) => h.invoke(`c${i}`, append(`${i}`)));
+    for (const done of open) done();
+    h.invoke("r", get)("?");
+    assert.throws(() => checkLinearizable(h.records, 1_000), SearchBudgetExceeded);
+    assert.equal(checkLinearizable(h.records).ok, false);
   });
 
   it("handles a long concurrent history", () => {
