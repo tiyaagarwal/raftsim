@@ -47,6 +47,9 @@ export interface ChaosReport {
   /** Reads answered, and operations in the history checked for linearizability. */
   readonly reads: number;
   readonly operations: number;
+  /** Highest compacted index, and InstallSnapshot messages delivered; 0 without compaction. */
+  readonly compacted: number;
+  readonly installs: number;
   readonly crashes: number;
   readonly partitions: number;
   readonly messages: number;
@@ -177,14 +180,16 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     if (leader === null) return false;
     // A write accepted by a leader that is then deposed may be discarded
     // (it was never committed), so a client must retry against the new leader.
+    // Once applied it may be compacted out of the log, so ask the state first.
+    const applied = leader.kv.get("final") === finalId;
     const inLog = leader.log.entries().some((e) => e.command.kind === "set" && e.command.id === finalId);
     // A leader also needs an entry of its own term before it can commit or
     // serve reads; the unsafe commit mode appends no no-op, so write again.
-    if (!inLog || leader.log.lastTerm !== leader.term) {
+    if ((!applied && !inLog) || leader.log.lastTerm !== leader.term) {
       leader.propose({ kind: "set", key: "final", value: finalId, id: finalId });
       return false;
     }
-    if (leader.kv.get("final") !== finalId) return false;
+    if (!applied) return false;
     for (const c of clients) c.poll(cluster);
     if (!clients.every((c) => c.idle)) return false;
     return cluster.upNodes().every((n) => n.lastApplied === leader.commitIndex && n.term === leader.term);
@@ -209,10 +214,13 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   checkExactlyOnce(nodes[0]?.kv.get("log") ?? "", appenders);
   // ...everything clients saw has a consistent real-time order...
   checkHistory(history);
-  // ...and no committed entry may have been lost anywhere.
+  // ...and no committed entry may have been lost anywhere. Compacted ones
+  // live on in snapshots, which were checked against a replay when loaded.
   for (const [index, entry] of cluster.checker.committed) {
     for (const id of cluster.ids) {
-      const mine = cluster.logOf(id).get(index);
+      const log = cluster.logOf(id);
+      if (index <= log.snapshotIndex) continue;
+      const mine = log.get(index);
       if (mine === undefined || !sameEntry(mine, entry)) {
         throw new LivenessFailure(`node ${id} lost committed index ${index}`);
       }
@@ -229,6 +237,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     retries: clients.reduce((a, c) => a + c.retries, 0),
     reads: readers.reduce((a, c) => a + c.reads, 0),
     operations: history.records.length,
+    compacted: cluster.compactedIndex,
+    installs: cluster.installsDelivered,
     crashes,
     partitions,
     messages: cluster.messagesSent,
