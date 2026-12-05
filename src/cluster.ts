@@ -59,6 +59,8 @@ export class Cluster {
   readonly #trace: ((line: string) => void) | undefined;
   #delivered = 0;
   #messagesSent = 0;
+  #installsDelivered = 0;
+  #compactedIndex = 0;
 
   constructor(opts: ClusterOptions) {
     if (!Number.isInteger(opts.size) || opts.size < 1) throw new RangeError("cluster size must be >= 1");
@@ -82,6 +84,16 @@ export class Cluster {
 
   get messagesSent(): number {
     return this.#messagesSent;
+  }
+
+  /** InstallSnapshot messages that reached a live node. */
+  get installsDelivered(): number {
+    return this.#installsDelivered;
+  }
+
+  /** Highest index any node has folded into a snapshot. */
+  get compactedIndex(): number {
+    return this.#compactedIndex;
   }
 
   node(id: NodeId): RaftNode | null {
@@ -191,6 +203,7 @@ export class Cluster {
       onApply: (node, index, entry) => this.checker.entryApplied(node, index, entry),
       onSnapshot: (node, index, snapshot) => {
         this.#log(`n${node} snapshot at index ${index}`);
+        this.#compactedIndex = Math.max(this.#compactedIndex, index);
         this.checker.snapshotLoaded(node, index, snapshot);
       },
     };
@@ -216,6 +229,7 @@ export class Cluster {
     if (!this.#connected(from, to)) return;
     const node = this.node(to);
     if (node === null) return;
+    if (msg.type === "InstallSnapshot") this.#installsDelivered++;
     node.receive(msg);
     if (++this.#delivered % this.#checkEvery === 0) this.checkLogs();
   }

@@ -89,6 +89,20 @@ describe("chaos", () => {
   });
 });
 
+describe("compaction under chaos", () => {
+  it("keeps every invariant with aggressive snapshot thresholds", () => {
+    let installs = 0;
+    for (const snapshotThreshold of [1, 5, 25]) {
+      for (let seed = 1; seed <= 60; seed++) {
+        const r = runChaos({ seed, raft: { snapshotThreshold } });
+        assert.ok(r.compacted > 0, `seed ${seed} never compacted`);
+        installs += r.installs;
+      }
+    }
+    assert.ok(installs > 0, "no follower ever needed a snapshot, so InstallSnapshot is untested");
+  });
+});
+
 describe("client sessions", () => {
   it("absorb retries: every acknowledged request is applied exactly once", () => {
     let retries = 0;

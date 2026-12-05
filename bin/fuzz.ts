@@ -5,6 +5,7 @@
  *   node bin/fuzz.ts                         # seeds 1..200
  *   node bin/fuzz.ts --seeds 2000 --from 5000
  *   node bin/fuzz.ts --seed 1234 --trace     # replay one seed with an event trace
+ *   node bin/fuzz.ts --snapshot-threshold 8  # compact aggressively, so followers need snapshots
  *   node bin/fuzz.ts --unsafe                # enable the figure-8 bug and watch it get caught
  *   node bin/fuzz.ts --no-sessions           # clients retry without sessions; duplicates get caught
  *   node bin/fuzz.ts --unsafe-reads          # reads skip the leadership check; stale ones get caught
@@ -24,6 +25,7 @@ const { values } = parseArgs({
     "unsafe-reads": { type: "boolean", default: false },
     readers: { type: "string", default: "3" },
     clients: { type: "string", default: "3" },
+    "snapshot-threshold": { type: "string", default: "0" },
     trace: { type: "boolean", default: false },
     "stop-on-failure": { type: "boolean", default: false },
   },
@@ -47,6 +49,7 @@ const ticks = int("ticks", values.ticks);
 const clients = int("clients", values.clients);
 
 const readers = int("readers", values.readers);
+const snapshotThreshold = int("snapshot-threshold", values["snapshot-threshold"]);
 const unsafeFlags = (["unsafe", "unsafe-reads", "no-sessions"] as const).filter((f) => values[f]);
 
 const started = performance.now();
@@ -63,7 +66,7 @@ for (const seed of seeds) {
         clients,
         readers,
         ...(values["no-sessions"] && { unsafeNoSessions: true }),
-        raft: { unsafeCommitPreviousTerms: values.unsafe, unsafeLocalReads: values["unsafe-reads"] },
+        raft: { snapshotThreshold, unsafeCommitPreviousTerms: values.unsafe, unsafeLocalReads: values["unsafe-reads"] },
         ...(values.trace && { trace: (line: string) => console.log(line) }),
       }),
     );
@@ -88,12 +91,19 @@ if (reports.length > 0) {
   console.log(
     `  clients: ${sum((r) => r.requests)} requests acknowledged exactly once, ${sum((r) => r.retries)} retried proposals`,
   );
+  if (snapshotThreshold > 0) {
+    console.log(
+      `  compaction: ${sum((r) => r.compacted)} entries compacted (furthest node per seed), ` +
+        `${sum((r) => r.installs)} snapshot installs delivered`,
+    );
+  }
   console.log(
     `  linearizability: ${sum((r) => r.operations)} client operations checked, including ${sum((r) => r.reads)} reads`,
   );
 }
 if (failures.length > 0) {
-  const flags = unsafeFlags.map((f) => ` --${f}`).join("");
+  const flags =
+    unsafeFlags.map((f) => ` --${f}`).join("") + (snapshotThreshold > 0 ? ` --snapshot-threshold ${snapshotThreshold}` : "");
   console.log(`  replay with: node bin/fuzz.ts --seed ${failures[0]?.seed}${flags} --trace`);
   process.exitCode = 1;
 }
