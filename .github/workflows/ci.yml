@@ -19,7 +19,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - name: Tests with coverage thresholds
+        run: npm run coverage
       - name: Fuzz 2000 seeds
         run: npm run fuzz -- --seeds 2000
       - name: Fuzz 2000 seeds with aggressive log compaction
