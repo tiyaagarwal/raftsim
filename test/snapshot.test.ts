@@ -72,6 +72,17 @@ describe("log compaction", () => {
     assert.ok((c.node(lagging) as RaftNode).log.snapshotIndex >= 50);
   });
 
+  it("does not resend a snapshot on every heartbeat while one is in flight", () => {
+    const { c, leader } = setup({ network: { minDelay: 90, maxDelay: 90 }, raft: { snapshotThreshold: THRESHOLD, electionTimeoutMin: 600, electionTimeoutMax: 900 } });
+    const lagging = c.ids.find((id) => id !== leader.id) as number;
+    c.crash(lagging);
+    writeUpTo(c, 1, 20);
+    c.restart(lagging);
+    converge(c, 20);
+    c.runFor(1_000);
+    assert.ok(c.installsDelivered >= 1 && c.installsDelivered <= 2, `${c.installsDelivered} snapshots delivered`);
+  });
+
   it("survives crashes during catch-up on a lossy, duplicating, reordering network", () => {
     const { c, leader } = setup({ network: { dropRate: 0.2, duplicateRate: 0.2, maxDelay: 60 } });
     const lagging = c.ids.find((id) => id !== leader.id) as number;
