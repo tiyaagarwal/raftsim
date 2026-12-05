@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { RaftLog } from "../src/log.ts";
 import type { Entry } from "../src/raft.ts";
+import { Rng } from "../src/rng.ts";
 
 const e = (term: number): Entry => ({ term, command: { kind: "noop" } });
 const terms = (log: RaftLog): number[] => log.entries().map((x) => x.term);
@@ -77,5 +78,66 @@ describe("RaftLog", () => {
       assert.equal(log.lastIndex, index);
       assert.equal(log.lastTerm, term);
     }
+  });
+});
+
+/** The obvious implementation: keep every entry and remember where the cut is. */
+class ModelLog {
+  readonly all: Entry[] = [];
+  cut = 0;
+}
+
+describe("RaftLog against an uncompacted model", () => {
+  it("agrees after 2000 random operation sequences", () => {
+    let compactions = 0;
+    let installs = 0;
+    for (let seed = 1; seed <= 2_000; seed++) {
+      const rng = new Rng(seed);
+      const log = new RaftLog();
+      const model = new ModelLog();
+      for (let step = 0; step < 60; step++) {
+        const roll = rng.next();
+        const last = model.all.length;
+        if (roll < 0.5) {
+          const entry = e(rng.int(1, 6));
+          model.all.push(entry);
+          assert.equal(log.append(entry), model.all.length);
+        } else if (roll < 0.65) {
+          const from = rng.int(model.cut + 1, last + 3);
+          log.truncateFrom(from);
+          if (from <= last) model.all.length = from - 1;
+        } else if (roll < 0.85) {
+          const to = rng.int(0, last + 1);
+          log.compactTo(to);
+          model.cut = Math.max(model.cut, to);
+          compactions++;
+        } else {
+          const index = rng.int(1, last + 5);
+          const term = rng.chance(0.5) ? (model.all[index - 1]?.term ?? 3) : rng.int(1, 6);
+          log.installSnapshot(index, term);
+          if (index > model.cut) {
+            if (model.all[index - 1]?.term !== term) {
+              // Conflict or gap: nothing but the snapshot survives. Entries below it are
+              // placeholders that no query can reach.
+              model.all.length = Math.min(model.all.length, index - 1);
+              while (model.all.length < index - 1) model.all.push(e(0));
+              model.all.push(e(term));
+            }
+            model.cut = index;
+            installs++;
+          }
+        }
+        const where = `seed ${seed} step ${step}`;
+        assert.equal(log.snapshotIndex, model.cut, where);
+        assert.equal(log.lastIndex, model.all.length, where);
+        assert.equal(log.lastTerm, model.all.at(-1)?.term ?? 0, where);
+        for (let i = 0; i <= model.all.length + 1; i++) {
+          assert.equal(log.get(i)?.term, i > model.cut ? model.all[i - 1]?.term : undefined, `${where} get(${i})`);
+          const expected = i === 0 && model.cut === 0 ? 0 : i >= model.cut ? model.all[i - 1]?.term : undefined;
+          assert.equal(log.termAt(i), expected, `${where} termAt(${i})`);
+        }
+      }
+    }
+    assert.ok(compactions > 1_000 && installs > 1_000);
   });
 });
