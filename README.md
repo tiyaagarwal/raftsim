@@ -40,7 +40,7 @@ Every snapshot that is taken, received or reloaded is compared with an independe
 
 ```
 $ node bin/fuzz.ts --seeds 1 --snapshot-threshold 10 --unsafe-snapshots
-seed 1: FAIL SnapshotIntegrity violated: node 3 loaded a snapshot at index 11 that differs
+seed 1: FAIL SnapshotIntegrity violated: node 4 loaded a snapshot at index 11 that differs
         from replaying the committed log
 ```
 
