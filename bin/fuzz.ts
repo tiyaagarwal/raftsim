@@ -8,6 +8,7 @@
  *   node bin/fuzz.ts --snapshot-threshold 8  # compact aggressively, so followers need snapshots
  *   node bin/fuzz.ts --snapshot-threshold 8 --unsafe-snapshots  # snapshots drop sessions; caught
  *   node bin/fuzz.ts --pre-vote --check-quorum   # enable the liveness extensions
+ *   node bin/fuzz.ts --transfers             # add leadership transfers to the fault mix
  *   node bin/fuzz.ts --unsafe                # enable the figure-8 bug and watch it get caught
  *   node bin/fuzz.ts --no-sessions           # clients retry without sessions; duplicates get caught
  *   node bin/fuzz.ts --unsafe-reads          # reads skip the leadership check; stale ones get caught
@@ -28,6 +29,7 @@ const { values } = parseArgs({
     "unsafe-snapshots": { type: "boolean", default: false },
     "pre-vote": { type: "boolean", default: false },
     "check-quorum": { type: "boolean", default: false },
+    transfers: { type: "boolean", default: false },
     readers: { type: "string", default: "3" },
     clients: { type: "string", default: "3" },
     "snapshot-threshold": { type: "string", default: "0" },
@@ -55,7 +57,7 @@ const clients = int("clients", values.clients);
 
 const readers = int("readers", values.readers);
 const snapshotThreshold = int("snapshot-threshold", values["snapshot-threshold"]);
-const switches = (["unsafe", "unsafe-reads", "unsafe-snapshots", "no-sessions", "pre-vote", "check-quorum"] as const).filter((f) => values[f]);
+const switches = (["unsafe", "unsafe-reads", "unsafe-snapshots", "no-sessions", "pre-vote", "check-quorum", "transfers"] as const).filter((f) => values[f]);
 
 const started = performance.now();
 const failures: { seed: number; error: string }[] = [];
@@ -70,6 +72,7 @@ for (const seed of seeds) {
         ticks,
         clients,
         readers,
+        transfers: values.transfers,
         ...(values["no-sessions"] && { unsafeNoSessions: true }),
         raft: {
           snapshotThreshold,
@@ -100,6 +103,7 @@ if (reports.length > 0) {
     `  totals: ${sum((r) => r.terms)} leader terms, ${sum((r) => r.committed)} committed entries, ` +
       `${sum((r) => r.crashes)} crashes, ${sum((r) => r.partitions)} partitions, ${sum((r) => r.messages)} messages`,
   );
+  if (values.transfers) console.log(`  leadership transfers started: ${sum((r) => r.transfers)}`);
   console.log(
     `  clients: ${sum((r) => r.requests)} requests acknowledged exactly once, ${sum((r) => r.retries)} retried proposals`,
   );

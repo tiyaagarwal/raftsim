@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { runChaos } from "../src/chaos.ts";
 import { Cluster, type ClusterOptions } from "../src/cluster.ts";
 import type { Command, RaftNode } from "../src/raft.ts";
 
@@ -64,5 +65,16 @@ describe("leadership transfer", () => {
     assert.equal(target.transferLeadership(leader.id), false);
     assert.equal(leader.transferLeadership(leader.id), false);
     assert.equal(leader.transferLeadership(99), false);
+  });
+});
+
+describe("leadership transfer under chaos", () => {
+  it("keeps every invariant, alone and combined with the other options", () => {
+    let transfers = 0;
+    for (let seed = 1; seed <= 100; seed++) {
+      transfers += runChaos({ seed, transfers: true }).transfers;
+      runChaos({ seed, transfers: true, raft: { preVote: true, checkQuorum: true, snapshotThreshold: 10 } });
+    }
+    assert.ok(transfers > 100, `only ${transfers} transfers were started`);
   });
 });
