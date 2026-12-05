@@ -69,7 +69,7 @@ export class Cluster {
     this.#trace = opts.trace;
     this.ids = Array.from({ length: opts.size }, (_, i) => i + 1);
     for (const id of this.ids) {
-      this.#storage.set(id, { currentTerm: 0, votedFor: null, log: new RaftLog() });
+      this.#storage.set(id, { currentTerm: 0, votedFor: null, log: new RaftLog(), snapshot: null });
       this.#startNode(id);
     }
   }
@@ -189,6 +189,10 @@ export class Cluster {
       },
       onCommit: (node, index, entry) => this.checker.entryCommitted(node, index, entry),
       onApply: (node, index, entry) => this.checker.entryApplied(node, index, entry),
+      onSnapshot: (node, index, snapshot) => {
+        this.#log(`n${node} snapshot at index ${index}`);
+        this.checker.snapshotLoaded(node, index, snapshot);
+      },
     };
   }
 

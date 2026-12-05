@@ -7,7 +7,7 @@
  * That is what lets the simulator run it deterministically.
  */
 import { InvariantViolation } from "./invariants.ts";
-import { KvStore } from "./kv.ts";
+import { KvStore, type KvSnapshot } from "./kv.ts";
 import type { RaftLog } from "./log.ts";
 import type { Cancel } from "./sim.ts";
 
@@ -47,6 +47,8 @@ export interface PersistentState {
   currentTerm: number;
   votedFor: NodeId | null;
   log: RaftLog;
+  /** The state machine as of `log.snapshotIndex`; null until the first compaction. */
+  snapshot: KvSnapshot | null;
 }
 
 export interface RequestVote {
@@ -89,7 +91,22 @@ export interface AppendEntriesReply {
   readonly readRound: number;
 }
 
-export type Message = RequestVote | RequestVoteReply | AppendEntries | AppendEntriesReply;
+/**
+ * Sent instead of AppendEntries to a follower that needs entries the leader has
+ * compacted away. The whole snapshot travels in one message. The follower
+ * answers with an ordinary AppendEntriesReply.
+ */
+export interface InstallSnapshot {
+  readonly type: "InstallSnapshot";
+  readonly term: number;
+  readonly leader: NodeId;
+  readonly lastIncludedIndex: number;
+  readonly lastIncludedTerm: number;
+  readonly snapshot: KvSnapshot;
+  readonly readRound: number;
+}
+
+export type Message = RequestVote | RequestVoteReply | AppendEntries | AppendEntriesReply | InstallSnapshot;
 
 export interface Host {
   random(): number;
@@ -98,6 +115,8 @@ export interface Host {
   onLeader?(node: NodeId, term: number, log: RaftLog): void;
   onCommit?(node: NodeId, index: number, entry: Entry): void;
   onApply?(node: NodeId, index: number, entry: Entry): void;
+  /** The node's state machine was snapshotted, or replaced by a snapshot. */
+  onSnapshot?(node: NodeId, index: number, snapshot: KvSnapshot): void;
 }
 
 export interface RaftConfig {
@@ -106,6 +125,8 @@ export interface RaftConfig {
   readonly heartbeatInterval: number;
   /** Maximum entries per AppendEntries message. */
   readonly maxBatch: number;
+  /** Snapshot and compact once this many applied entries are held in the log; 0 never compacts. */
+  readonly snapshotThreshold: number;
   /**
    * DELIBERATELY UNSAFE. Lets a leader commit entries from earlier terms by
    * counting replicas (and drops the election no-op that would otherwise mask
@@ -128,6 +149,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   electionTimeoutMax: 300,
   heartbeatInterval: 50,
   maxBatch: 64,
+  snapshotThreshold: 0,
   unsafeCommitPreviousTerms: false,
   unsafeLocalReads: false,
 });
@@ -217,6 +239,8 @@ export class RaftNode {
   // ---- lifecycle -----------------------------------------------------------
 
   start(): void {
+    const { snapshot, log } = this.#state;
+    if (snapshot !== null) this.#loadSnapshot(log.snapshotIndex, snapshot);
     this.#resetElectionTimer();
   }
 
@@ -271,6 +295,8 @@ export class RaftNode {
         return this.#onAppendEntries(msg);
       case "AppendEntriesReply":
         return this.#onAppendEntriesReply(msg);
+      case "InstallSnapshot":
+        return this.#onInstallSnapshot(msg);
     }
   }
 
@@ -297,39 +323,32 @@ export class RaftNode {
   }
 
   #onAppendEntries(m: AppendEntries): void {
-    const s = this.#state;
-    const reject = (hint: number): void =>
-      this.#host.send(m.leader, {
-        type: "AppendEntriesReply",
-        term: s.currentTerm,
-        from: this.id,
-        success: false,
-        matchIndex: 0,
-        hint,
-        readRound: m.readRound,
-      });
+    if (m.term < this.#state.currentTerm) return this.#replyToLeader(m, false, 0, 0);
+    this.#acceptLeader(m.term, m.leader);
 
-    if (m.term < s.currentTerm) return reject(0);
+    const log = this.#state.log;
+    let { prevLogIndex, prevLogTerm, entries } = m;
+    if (prevLogIndex < log.snapshotIndex) {
+      // A delayed message that starts inside our snapshot. Those entries are
+      // committed, so they already match; check only what follows.
+      entries = entries.slice(log.snapshotIndex - prevLogIndex);
+      prevLogIndex = log.snapshotIndex;
+      prevLogTerm = log.snapshotTerm;
+    }
+    if (prevLogIndex > log.lastIndex) return this.#replyToLeader(m, false, 0, log.lastIndex + 1);
 
-    // m.term === currentTerm: m.leader is the legitimate leader of this term.
-    if (this.#role !== "follower") this.#becomeFollower(m.term);
-    this.#leaderId = m.leader;
-    this.#resetElectionTimer();
-
-    if (m.prevLogIndex > this.lastLogIndex) return reject(this.lastLogIndex + 1);
-
-    const localPrevTerm = this.#termAt(m.prevLogIndex);
-    if (localPrevTerm !== m.prevLogTerm) {
+    const localPrevTerm = this.#termAt(prevLogIndex);
+    if (localPrevTerm !== prevLogTerm) {
       // Skip back over the whole conflicting term in one round trip.
-      let i = m.prevLogIndex;
+      let i = prevLogIndex;
       while (i > this.#commitIndex + 1 && this.#termAt(i - 1) === localPrevTerm) i--;
-      return reject(i);
+      return this.#replyToLeader(m, false, 0, i);
     }
 
-    for (let k = 0; k < m.entries.length; k++) {
-      const index = m.prevLogIndex + 1 + k;
-      const entry = m.entries[k] as Entry;
-      if (index <= this.lastLogIndex) {
+    for (let k = 0; k < entries.length; k++) {
+      const index = prevLogIndex + 1 + k;
+      const entry = entries[k] as Entry;
+      if (index <= log.lastIndex) {
         if (this.#termAt(index) === entry.term) continue; // already have it (duplicate / reordered RPC)
         if (index <= this.#commitIndex) {
           throw new InvariantViolation(
@@ -337,22 +356,46 @@ export class RaftNode {
             `node ${this.id} was asked to overwrite its committed index ${index}`,
           );
         }
-        s.log.truncateFrom(index); // drop the conflicting suffix
+        log.truncateFrom(index); // drop the conflicting suffix
       }
-      s.log.append(entry);
+      log.append(entry);
     }
 
-    const matchIndex = m.prevLogIndex + m.entries.length;
+    const matchIndex = prevLogIndex + entries.length;
     if (m.leaderCommit > this.#commitIndex) {
       this.#setCommitIndex(Math.min(m.leaderCommit, matchIndex));
     }
+    this.#replyToLeader(m, true, matchIndex, 0);
+  }
+
+  #onInstallSnapshot(m: InstallSnapshot): void {
+    if (m.term < this.#state.currentTerm) return this.#replyToLeader(m, false, 0, 0);
+    this.#acceptLeader(m.term, m.leader);
+    // A stale snapshot must not rewind the state machine. What it covers is
+    // committed here too, so the leader can still count it as matched.
+    if (m.lastIncludedIndex > this.#commitIndex) {
+      this.#state.log.installSnapshot(m.lastIncludedIndex, m.lastIncludedTerm);
+      this.#state.snapshot = m.snapshot;
+      this.#loadSnapshot(m.lastIncludedIndex, m.snapshot);
+    }
+    this.#replyToLeader(m, true, m.lastIncludedIndex, 0);
+  }
+
+  /** The sender is the legitimate leader of the current term. */
+  #acceptLeader(term: number, leader: NodeId): void {
+    if (this.#role !== "follower") this.#becomeFollower(term);
+    this.#leaderId = leader;
+    this.#resetElectionTimer();
+  }
+
+  #replyToLeader(m: AppendEntries | InstallSnapshot, success: boolean, matchIndex: number, hint: number): void {
     this.#host.send(m.leader, {
       type: "AppendEntriesReply",
-      term: s.currentTerm,
+      term: this.#state.currentTerm,
       from: this.id,
-      success: true,
+      success,
       matchIndex,
-      hint: 0,
+      hint,
       readRound: m.readRound,
     });
   }
@@ -450,6 +493,19 @@ export class RaftNode {
 
   #sendAppend(peer: NodeId): void {
     const next = this.#nextIndex.get(peer) ?? this.lastLogIndex + 1;
+    const { log, snapshot } = this.#state;
+    if (next < log.firstIndex && snapshot !== null) {
+      this.#host.send(peer, {
+        type: "InstallSnapshot",
+        term: this.#state.currentTerm,
+        leader: this.id,
+        lastIncludedIndex: log.snapshotIndex,
+        lastIncludedTerm: log.snapshotTerm,
+        snapshot,
+        readRound: this.#readRound,
+      });
+      return;
+    }
     const prevLogIndex = next - 1;
     this.#host.send(peer, {
       type: "AppendEntries",
@@ -488,6 +544,28 @@ export class RaftNode {
       this.kv.apply(entry.command);
       this.#host.onApply?.(this.id, this.#lastApplied, entry);
     }
+    this.#maybeCompact();
+  }
+
+  // ---- snapshots -----------------------------------------------------------
+
+  /** Fold the applied prefix of the log into a snapshot once it grows past the threshold. */
+  #maybeCompact(): void {
+    const threshold = this.#config.snapshotThreshold;
+    const { log } = this.#state;
+    if (threshold <= 0 || this.#lastApplied - log.snapshotIndex < threshold) return;
+    const snapshot = this.kv.snapshot();
+    // Persisted together: a crash must never leave a compacted log without its snapshot.
+    this.#state.snapshot = snapshot;
+    log.compactTo(this.#lastApplied);
+    this.#host.onSnapshot?.(this.id, this.#lastApplied, snapshot);
+  }
+
+  #loadSnapshot(index: number, snapshot: KvSnapshot): void {
+    this.kv.restore(snapshot);
+    this.#commitIndex = index;
+    this.#lastApplied = index;
+    this.#host.onSnapshot?.(this.id, index, snapshot);
   }
 
   // ---- linearizable reads --------------------------------------------------
