@@ -106,7 +106,36 @@ export interface InstallSnapshot {
   readonly readRound: number;
 }
 
-export type Message = RequestVote | RequestVoteReply | AppendEntries | AppendEntriesReply | InstallSnapshot;
+/**
+ * Asks whether the receiver would vote for the sender in term `term`, without
+ * either side changing any state (Raft thesis, section 9.6).
+ */
+export interface PreVote {
+  readonly type: "PreVote";
+  /** The term the sender would campaign in: one past its current term. */
+  readonly term: number;
+  readonly candidate: NodeId;
+  readonly lastLogIndex: number;
+  readonly lastLogTerm: number;
+}
+
+export interface PreVoteReply {
+  readonly type: "PreVoteReply";
+  /** The responder's current term. */
+  readonly term: number;
+  readonly forTerm: number;
+  readonly from: NodeId;
+  readonly granted: boolean;
+}
+
+export type Message =
+  | RequestVote
+  | RequestVoteReply
+  | AppendEntries
+  | AppendEntriesReply
+  | InstallSnapshot
+  | PreVote
+  | PreVoteReply;
 
 export interface Host {
   random(): number;
@@ -127,6 +156,11 @@ export interface RaftConfig {
   readonly maxBatch: number;
   /** Snapshot and compact once this many applied entries are held in the log; 0 never compacts. */
   readonly snapshotThreshold: number;
+  /**
+   * Only start an election after a majority says it would vote for us, so a
+   * node that was cut off cannot depose a working leader with its high term.
+   */
+  readonly preVote: boolean;
   /**
    * DELIBERATELY UNSAFE. Lets a leader commit entries from earlier terms by
    * counting replicas (and drops the election no-op that would otherwise mask
@@ -159,6 +193,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   heartbeatInterval: 50,
   maxBatch: 64,
   snapshotThreshold: 0,
+  preVote: false,
   unsafeCommitPreviousTerms: false,
   unsafeLocalReads: false,
   unsafeSnapshotWithoutSessions: false,
@@ -200,6 +235,10 @@ export class RaftNode {
   #commitIndex = 0;
   #lastApplied = 0;
   #votes = new Set<NodeId>();
+  /** Pre-votes collected for the next term, or null when not canvassing. */
+  #preVotes: Set<NodeId> | null = null;
+  /** Running while a leader has been heard from within the minimum election timeout. */
+  #leaderLease: Cancel | null = null;
   #readRound = 0;
   /** peers with a snapshot on the way -> heartbeats left before it is presumed lost */
   readonly #snapshotInFlight = new Map<NodeId, number>();
@@ -263,6 +302,7 @@ export class RaftNode {
     this.#heartbeatTimer?.();
     this.#electionTimer = null;
     this.#heartbeatTimer = null;
+    this.#leaderLease?.();
     // A crashed node answers nobody: its clients are left to time out.
     this.#pendingReads = [];
   }
@@ -298,7 +338,9 @@ export class RaftNode {
 
   receive(msg: Message): void {
     if (this.#stopped) return;
-    if (msg.term > this.#state.currentTerm) this.#becomeFollower(msg.term);
+    // A PreVote and a grant of one name a term nobody has entered yet.
+    const prospective = msg.type === "PreVote" || (msg.type === "PreVoteReply" && msg.granted);
+    if (!prospective && msg.term > this.#state.currentTerm) this.#becomeFollower(msg.term);
     switch (msg.type) {
       case "RequestVote":
         return this.#onRequestVote(msg);
@@ -310,6 +352,10 @@ export class RaftNode {
         return this.#onAppendEntriesReply(msg);
       case "InstallSnapshot":
         return this.#onInstallSnapshot(msg);
+      case "PreVote":
+        return this.#onPreVote(msg);
+      case "PreVoteReply":
+        return this.#onPreVoteReply(msg);
     }
   }
 
@@ -317,10 +363,7 @@ export class RaftNode {
     const s = this.#state;
     let granted = false;
     if (m.term === s.currentTerm && (s.votedFor === null || s.votedFor === m.candidate)) {
-      const myLastTerm = this.#termAt(this.lastLogIndex);
-      const upToDate =
-        m.lastLogTerm > myLastTerm || (m.lastLogTerm === myLastTerm && m.lastLogIndex >= this.lastLogIndex);
-      if (upToDate) {
+      if (this.#isUpToDate(m.lastLogIndex, m.lastLogTerm)) {
         s.votedFor = m.candidate;
         granted = true;
         this.#resetElectionTimer();
@@ -333,6 +376,28 @@ export class RaftNode {
     if (this.#role !== "candidate" || m.term !== this.#state.currentTerm || !m.granted) return;
     this.#votes.add(m.from);
     if (this.#votes.size >= this.#majority()) this.#becomeLeader();
+  }
+
+  /** The election restriction of section 5.4.1: never vote for a log behind ours. */
+  #isUpToDate(lastLogIndex: number, lastLogTerm: number): boolean {
+    const mine = this.#state.log.lastTerm;
+    return lastLogTerm > mine || (lastLogTerm === mine && lastLogIndex >= this.lastLogIndex);
+  }
+
+  #onPreVote(m: PreVote): void {
+    const term = this.#state.currentTerm;
+    const granted =
+      m.term > term &&
+      this.#role !== "leader" &&
+      this.#leaderLease === null &&
+      this.#isUpToDate(m.lastLogIndex, m.lastLogTerm);
+    this.#host.send(m.candidate, { type: "PreVoteReply", term, forTerm: m.term, from: this.id, granted });
+  }
+
+  #onPreVoteReply(m: PreVoteReply): void {
+    if (this.#preVotes === null || m.forTerm !== this.#state.currentTerm + 1 || !m.granted) return;
+    this.#preVotes.add(m.from);
+    if (this.#preVotes.size >= this.#majority()) this.#startElection();
   }
 
   #onAppendEntries(m: AppendEntries): void {
@@ -398,6 +463,11 @@ export class RaftNode {
   #acceptLeader(term: number, leader: NodeId): void {
     if (this.#role !== "follower") this.#becomeFollower(term);
     this.#leaderId = leader;
+    this.#preVotes = null;
+    this.#leaderLease?.();
+    this.#leaderLease = this.#setTimer(this.#config.electionTimeoutMin, () => {
+      this.#leaderLease = null;
+    });
     this.#resetElectionTimer();
   }
 
@@ -440,9 +510,28 @@ export class RaftNode {
 
   // ---- role transitions ----------------------------------------------------
 
-  #startElection(): void {
+  #onElectionTimeout(): void {
     this.#electionTimer = null;
     if (this.#role === "leader") return;
+    if (this.#config.preVote) this.#startPreVote();
+    else this.#startElection();
+  }
+
+  #startPreVote(): void {
+    // Our term, vote and role stay as they are until a majority is on side.
+    this.#leaderId = null;
+    this.#preVotes = new Set([this.id]);
+    this.#resetElectionTimer();
+    if (this.#preVotes.size >= this.#majority()) return this.#startElection();
+    const term = this.#state.currentTerm + 1;
+    const { lastIndex: lastLogIndex, lastTerm: lastLogTerm } = this.#state.log;
+    for (const peer of this.#peers) {
+      this.#host.send(peer, { type: "PreVote", term, candidate: this.id, lastLogIndex, lastLogTerm });
+    }
+  }
+
+  #startElection(): void {
+    this.#preVotes = null;
     const s = this.#state;
     s.currentTerm++;
     s.votedFor = this.id;
@@ -451,8 +540,7 @@ export class RaftNode {
     this.#votes = new Set([this.id]);
     this.#resetElectionTimer();
     if (this.#votes.size >= this.#majority()) return this.#becomeLeader();
-    const lastLogIndex = this.lastLogIndex;
-    const lastLogTerm = this.#termAt(lastLogIndex);
+    const { lastIndex: lastLogIndex, lastTerm: lastLogTerm } = s.log;
     for (const peer of this.#peers) {
       this.#host.send(peer, { type: "RequestVote", term: s.currentTerm, candidate: this.id, lastLogIndex, lastLogTerm });
     }
@@ -465,6 +553,7 @@ export class RaftNode {
       s.votedFor = null;
     }
     const wasLeader = this.#role === "leader";
+    this.#preVotes = null;
     this.#role = "follower";
     if (wasLeader) {
       this.#leaderId = null;
@@ -662,6 +751,6 @@ export class RaftNode {
     this.#electionTimer?.();
     const { electionTimeoutMin: min, electionTimeoutMax: max } = this.#config;
     const delay = min + Math.floor(this.#host.random() * (max - min + 1));
-    this.#electionTimer = this.#setTimer(delay, () => this.#startElection());
+    this.#electionTimer = this.#setTimer(delay, () => this.#onElectionTimeout());
   }
 }
