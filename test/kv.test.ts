@@ -61,4 +61,34 @@ describe("KvStore", () => {
     }
     assert.deepEqual(withRetries.entries(), once.entries());
   });
+
+  it("round-trips through a snapshot, replacing whatever was there", () => {
+    const source = new KvStore();
+    source.apply(append("b", "2", "c1", 1));
+    source.apply(append("a", "1", "c2", 4));
+    const copy = new KvStore();
+    copy.apply(append("stale", "x", "c9", 9));
+    copy.restore(source.snapshot());
+    assert.deepEqual(copy.snapshot(), source.snapshot());
+    assert.equal(copy.has("stale"), false);
+    assert.equal(copy.lastSeq("c9"), 0);
+  });
+
+  it("keeps deduplicating after a restore, because sessions travel with the data", () => {
+    const source = new KvStore();
+    source.apply(append("a", "1", "c1", 1));
+    const copy = new KvStore();
+    copy.restore(source.snapshot());
+    assert.equal(copy.apply(append("a", "1", "c1", 1)), "duplicate");
+    assert.equal(copy.get("a"), "1");
+  });
+
+  it("takes snapshots that later writes do not change", () => {
+    const kv = new KvStore();
+    kv.apply(append("a", "1", "c1", 1));
+    const before = JSON.stringify(kv.snapshot());
+    const snapshot = kv.snapshot();
+    kv.apply(append("a", "2", "c1", 2));
+    assert.equal(JSON.stringify(snapshot), before);
+  });
 });
