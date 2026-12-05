@@ -128,6 +128,16 @@ export interface PreVoteReply {
   readonly granted: boolean;
 }
 
+/**
+ * Tells an up-to-date follower to campaign at once, handing it leadership
+ * (Raft thesis, section 3.10).
+ */
+export interface TimeoutNow {
+  readonly type: "TimeoutNow";
+  readonly term: number;
+  readonly leader: NodeId;
+}
+
 export type Message =
   | RequestVote
   | RequestVoteReply
@@ -135,7 +145,8 @@ export type Message =
   | AppendEntriesReply
   | InstallSnapshot
   | PreVote
-  | PreVoteReply;
+  | PreVoteReply
+  | TimeoutNow;
 
 export interface Host {
   random(): number;
@@ -248,6 +259,8 @@ export class RaftNode {
   /** As leader: peers that have answered since the last quorum check. */
   readonly #responsive = new Set<NodeId>();
   #quorumTimer: Cancel | null = null;
+  /** As leader: the follower we are handing over to, and the timer that gives up on it. */
+  #transfer: { readonly target: NodeId; readonly cancel: Cancel } | null = null;
   #readRound = 0;
   /** peers with a snapshot on the way -> heartbeats left before it is presumed lost */
   readonly #snapshotInFlight = new Map<NodeId, number>();
@@ -313,6 +326,7 @@ export class RaftNode {
     this.#heartbeatTimer = null;
     this.#leaderLease?.();
     this.#quorumTimer?.();
+    this.#endTransfer();
     // A crashed node answers nobody: its clients are left to time out.
     this.#pendingReads = [];
   }
@@ -321,6 +335,8 @@ export class RaftNode {
 
   propose(command: Command): ProposeResult {
     if (this.#stopped || this.#role !== "leader") return { ok: false, leaderHint: this.#leaderId };
+    // New entries would keep the successor from ever catching up.
+    if (this.#transfer !== null) return { ok: false, leaderHint: this.#transfer.target };
     const term = this.#state.currentTerm;
     const index = this.#state.log.append(Object.freeze({ term, command }));
     for (const peer of this.#peers) this.#sendAppend(peer);
@@ -342,6 +358,24 @@ export class RaftNode {
     // one is outstanding, later reads wait and share the next.
     this.#pendingReads.push({ round: this.#readRound + 1, done });
     this.#serveReads();
+  }
+
+  /**
+   * Hand leadership to `target`: stop accepting writes, bring it up to date,
+   * then tell it to campaign. Gives up, and resumes accepting writes, if that
+   * has not worked within an election timeout. Returns false if this node
+   * cannot start the transfer.
+   */
+  transferLeadership(target: NodeId): boolean {
+    if (this.#stopped || this.#role !== "leader" || this.#transfer !== null) return false;
+    if (!this.#peers.includes(target)) return false;
+    const cancel = this.#setTimer(this.#config.electionTimeoutMax, () => {
+      this.#transfer = null;
+    });
+    this.#transfer = { target, cancel };
+    if (this.#matchIndex.get(target) === this.lastLogIndex) this.#sendTimeoutNow(target);
+    else this.#sendAppend(target);
+    return true;
   }
 
   // ---- message handling ----------------------------------------------------
@@ -366,6 +400,8 @@ export class RaftNode {
         return this.#onPreVote(msg);
       case "PreVoteReply":
         return this.#onPreVoteReply(msg);
+      case "TimeoutNow":
+        return this.#onTimeoutNow(msg);
     }
   }
 
@@ -408,6 +444,21 @@ export class RaftNode {
     if (this.#preVotes === null || m.forTerm !== this.#state.currentTerm + 1 || !m.granted) return;
     this.#preVotes.add(m.from);
     if (this.#preVotes.size >= this.#majority()) this.#startElection();
+  }
+
+  #onTimeoutNow(m: TimeoutNow): void {
+    // The term check discards a delayed or duplicated copy once any election has happened.
+    if (m.term !== this.#state.currentTerm || this.#role === "leader") return;
+    this.#startElection();
+  }
+
+  #sendTimeoutNow(target: NodeId): void {
+    this.#host.send(target, { type: "TimeoutNow", term: this.#state.currentTerm, leader: this.id });
+  }
+
+  #endTransfer(): void {
+    this.#transfer?.cancel();
+    this.#transfer = null;
   }
 
   #onAppendEntries(m: AppendEntries): void {
@@ -508,6 +559,9 @@ export class RaftNode {
         this.#advanceCommit();
       }
       if ((this.#nextIndex.get(m.from) ?? 0) <= this.lastLogIndex) this.#sendAppend(m.from);
+      else if (this.#transfer?.target === m.from && this.#matchIndex.get(m.from) === this.lastLogIndex) {
+        this.#sendTimeoutNow(m.from);
+      }
       return this.#serveReads();
     }
     // Rejected: back off, but never below what the follower is known to hold.
@@ -572,6 +626,7 @@ export class RaftNode {
       this.#heartbeatTimer = null;
       this.#quorumTimer?.();
       this.#quorumTimer = null;
+      this.#endTransfer();
     }
     if (this.#electionTimer === null) this.#resetElectionTimer();
     if (wasLeader) this.#failReads();
