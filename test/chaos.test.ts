@@ -101,6 +101,13 @@ describe("compaction under chaos", () => {
     }
     assert.ok(installs > 0, "no follower ever needed a snapshot, so InstallSnapshot is untested");
   });
+
+  it("catches a snapshot that leaves out the session table", () => {
+    assert.throws(
+      () => runChaos({ seed: 1, raft: { snapshotThreshold: 10, unsafeSnapshotWithoutSessions: true } }),
+      (e: unknown) => e instanceof InvariantViolation && e.invariant === "SnapshotIntegrity",
+    );
+  });
 });
 
 describe("client sessions", () => {

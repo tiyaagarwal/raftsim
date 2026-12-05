@@ -142,6 +142,12 @@ export interface RaftConfig {
    * checker can be shown to catch it.
    */
   readonly unsafeLocalReads: boolean;
+  /**
+   * DELIBERATELY UNSAFE. Leaves the session table out of snapshots, so a
+   * replica rebuilt from one would apply retried requests again. Exists only
+   * so the snapshot integrity check can be shown to catch it.
+   */
+  readonly unsafeSnapshotWithoutSessions: boolean;
 }
 
 export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
@@ -152,6 +158,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   snapshotThreshold: 0,
   unsafeCommitPreviousTerms: false,
   unsafeLocalReads: false,
+  unsafeSnapshotWithoutSessions: false,
 });
 
 export type Role = "follower" | "candidate" | "leader";
@@ -554,7 +561,8 @@ export class RaftNode {
     const threshold = this.#config.snapshotThreshold;
     const { log } = this.#state;
     if (threshold <= 0 || this.#lastApplied - log.snapshotIndex < threshold) return;
-    const snapshot = this.kv.snapshot();
+    const full = this.kv.snapshot();
+    const snapshot = this.#config.unsafeSnapshotWithoutSessions ? { ...full, sessions: [] } : full;
     // Persisted together: a crash must never leave a compacted log without its snapshot.
     this.#state.snapshot = snapshot;
     log.compactTo(this.#lastApplied);

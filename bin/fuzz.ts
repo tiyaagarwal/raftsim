@@ -6,6 +6,7 @@
  *   node bin/fuzz.ts --seeds 2000 --from 5000
  *   node bin/fuzz.ts --seed 1234 --trace     # replay one seed with an event trace
  *   node bin/fuzz.ts --snapshot-threshold 8  # compact aggressively, so followers need snapshots
+ *   node bin/fuzz.ts --snapshot-threshold 8 --unsafe-snapshots  # snapshots drop sessions; caught
  *   node bin/fuzz.ts --unsafe                # enable the figure-8 bug and watch it get caught
  *   node bin/fuzz.ts --no-sessions           # clients retry without sessions; duplicates get caught
  *   node bin/fuzz.ts --unsafe-reads          # reads skip the leadership check; stale ones get caught
@@ -23,6 +24,7 @@ const { values } = parseArgs({
     unsafe: { type: "boolean", default: false },
     "no-sessions": { type: "boolean", default: false },
     "unsafe-reads": { type: "boolean", default: false },
+    "unsafe-snapshots": { type: "boolean", default: false },
     readers: { type: "string", default: "3" },
     clients: { type: "string", default: "3" },
     "snapshot-threshold": { type: "string", default: "0" },
@@ -50,7 +52,7 @@ const clients = int("clients", values.clients);
 
 const readers = int("readers", values.readers);
 const snapshotThreshold = int("snapshot-threshold", values["snapshot-threshold"]);
-const unsafeFlags = (["unsafe", "unsafe-reads", "no-sessions"] as const).filter((f) => values[f]);
+const unsafeFlags = (["unsafe", "unsafe-reads", "unsafe-snapshots", "no-sessions"] as const).filter((f) => values[f]);
 
 const started = performance.now();
 const failures: { seed: number; error: string }[] = [];
@@ -66,7 +68,12 @@ for (const seed of seeds) {
         clients,
         readers,
         ...(values["no-sessions"] && { unsafeNoSessions: true }),
-        raft: { snapshotThreshold, unsafeCommitPreviousTerms: values.unsafe, unsafeLocalReads: values["unsafe-reads"] },
+        raft: {
+          snapshotThreshold,
+          unsafeCommitPreviousTerms: values.unsafe,
+          unsafeLocalReads: values["unsafe-reads"],
+          unsafeSnapshotWithoutSessions: values["unsafe-snapshots"],
+        },
         ...(values.trace && { trace: (line: string) => console.log(line) }),
       }),
     );
