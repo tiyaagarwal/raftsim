@@ -22,3 +22,5 @@ jobs:
       - run: npm test
       - name: Fuzz 2000 seeds
         run: npm run fuzz -- --seeds 2000
+      - name: Fuzz 2000 seeds with aggressive log compaction
+        run: npm run fuzz -- --seeds 2000 --snapshot-threshold 5
