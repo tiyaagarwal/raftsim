@@ -31,6 +31,19 @@ There are no runtime dependencies. It runs on Node's built-in TypeScript type st
 
 **Linearizable reads** ([`src/raft.ts`](src/raft.ts)). Reading the leader's local state isn't safe: a leader cut off by a partition doesn't know it has been replaced, and will happily return old data. `read()` implements ReadIndex (section 6.4 of the Raft thesis). The leader waits until it has committed an entry of its own term, starts a heartbeat round, and answers only after a majority has echoed that round (or a later one). Nothing is written to the log. Rounds are numbered, so a delayed or duplicated reply to an older heartbeat can't confirm a newer read. Only one round is outstanding at a time: reads that arrive during it share the next one, so a burst of 100 reads costs two rounds rather than 100.
 
+**Log compaction and snapshots** ([`src/log.ts`](src/log.ts)). Once `snapshotThreshold` applied entries pile up, a node stores a snapshot of its state machine and drops those entries; a follower that needs them gets the snapshot in an `InstallSnapshot` RPC (section 7 of the paper). Three details matter:
+- The snapshot includes the session table. Without it, a replica rebuilt from a snapshot would apply a retried request a second time.
+- A snapshot that is older than what the follower has committed is acknowledged but not loaded, so a delayed message can't rewind the state machine.
+- Only one snapshot is in flight per follower. Resending it with every heartbeat was safe but wasteful: limiting it cut deliveries in a 2,000-seed run at threshold 1 from 196,558 to 68,459.
+
+Every snapshot that is taken, received or reloaded is compared with an independent replay of the committed entries. `--unsafe-snapshots` leaves the sessions out, and that check reports it:
+
+```
+$ node bin/fuzz.ts --seeds 1 --snapshot-threshold 10 --unsafe-snapshots
+seed 1: FAIL SnapshotIntegrity violated: node 3 loaded a snapshot at index 11 that differs
+        from replaying the committed log
+```
+
 **Simulator** ([`src/sim.ts`](src/sim.ts), [`src/cluster.ts`](src/cluster.ts))
 - A discrete-event scheduler on a binary heap, with FIFO tie-breaking for determinism
 - A network that delays, reorders, drops and duplicates messages, and supports partitions that also cut off messages already in flight
@@ -45,6 +58,7 @@ There are no runtime dependencies. It runs on Node's built-in TypeScript type st
 | State Machine Safety: one entry per committed index, ever | every commit and apply |
 | Log Matching: same index and term means an identical prefix | every 50 messages, plus each step |
 | Applied in order: no gaps, no repeats per node incarnation | every apply |
+| Snapshot integrity: a snapshot equals a replay of the committed log, sessions included | every snapshot taken, installed or reloaded |
 | Exactly once: every acknowledged client request is applied once, in issue order | end of each chaos run |
 | Linearizability: client-observed reads and writes have a legal real-time order | end of each chaos run |
 
@@ -76,8 +90,8 @@ seed 11: FAIL Linearizability violated: key r1: no valid order includes get(r1) 
 
 ```
 $ node bin/fuzz.ts --seeds 3 --no-sessions
-seed 1: FAIL ExactlyOnce violated: request c2.9; was applied 7 times
-seed 2: FAIL ExactlyOnce violated: request c2.19; was applied 3 times
+seed 1: FAIL ExactlyOnce violated: request c1.3; was applied 2 times
+seed 2: FAIL ExactlyOnce violated: request c1.7; was applied 2 times
 seed 3: FAIL ExactlyOnce violated: request c1.3; was applied 3 times
 ```
 
@@ -97,6 +111,7 @@ npm test             # unit, integration and 300+ seed chaos tests
 npm run typecheck
 npm run fuzz -- --seeds 5000 --from 1          # broad search
 npm run fuzz -- --seed 2425 --unsafe --trace     # replay one run with an event trace
+npm run fuzz -- --snapshot-threshold 5           # compact aggressively
 npm run fuzz -- --readers 6 --unsafe-reads     # reads without the leadership check
 npm run fuzz -- --clients 8 --no-sessions      # show what retries do without sessions
 npm run fuzz -- --size 7 --ticks 50000         # bigger cluster, longer runs
@@ -129,11 +144,12 @@ c.heal();
 
 ## Not implemented (yet)
 
-Log compaction and snapshots, and membership changes. They're planned for this week; see [PLAN.md](PLAN.md).
+Membership changes. They're planned for this week; see [PLAN.md](PLAN.md).
 
 ## Limitations
 
 - Followers don't serve reads.
+- A snapshot travels in a single message. A real transport would send it in chunks.
 - Checking linearizability is NP-complete. It's fast on the register histories the chaos runs produce, but on adversarial histories the checker gives up after a million search states per key and says so.
 - Sessions are never expired, so the session table grows with the number of distinct clients.
 
