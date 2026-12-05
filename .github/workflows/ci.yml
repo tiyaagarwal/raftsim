@@ -24,3 +24,5 @@ jobs:
         run: npm run fuzz -- --seeds 2000
       - name: Fuzz 2000 seeds with aggressive log compaction
         run: npm run fuzz -- --seeds 2000 --snapshot-threshold 5
+      - name: Fuzz 2000 seeds with PreVote, CheckQuorum and compaction
+        run: npm run fuzz -- --seeds 2000 --pre-vote --check-quorum --snapshot-threshold 20
