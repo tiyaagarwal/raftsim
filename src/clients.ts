@@ -5,7 +5,7 @@
  */
 import type { Cluster } from "./cluster.ts";
 import type { History, Operation } from "./history.ts";
-import type { Command } from "./raft.ts";
+import type { Command, RaftNode } from "./raft.ts";
 import type { Rng } from "./rng.ts";
 
 type Write = Exclude<Command, { kind: "noop" }>;
@@ -24,14 +24,21 @@ class RetriedWrite {
   attempt(cluster: Cluster): boolean {
     const leader = cluster.leader();
     if (leader === null) return false;
-    // Acknowledge once the request is applied on the leader the client reached.
-    const at = leader.log.entries().findIndex((e) => e.command.kind !== "noop" && e.command.id === this.command.id);
-    if (at >= 0 && leader.log.firstIndex + at <= leader.lastApplied) return true;
+    if (this.#appliedOn(leader)) return true;
     if (leader.propose(this.command).ok) {
       if (this.#proposed) this.retries++;
       this.#proposed = true;
     }
     return false;
+  }
+
+  /** Whether the leader the client reached has applied the request. */
+  #appliedOn(leader: RaftNode): boolean {
+    const { session } = this.command;
+    // The session table survives compaction; the log entry may not.
+    if (session !== undefined) return leader.kv.lastSeq(session.client) >= session.seq;
+    const at = leader.log.entries().findIndex((e) => e.command.kind !== "noop" && e.command.id === this.command.id);
+    return at >= 0 && leader.log.firstIndex + at <= leader.lastApplied;
   }
 }
 
