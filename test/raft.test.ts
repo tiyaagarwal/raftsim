@@ -32,7 +32,7 @@ function writeEverywhere(c: Cluster, key: string, value: string): void {
   assert.ok(
     c.runUntil(() => {
       const l = c.leader();
-      if (l !== null && !l.log.some((e) => e.command.kind === "set" && e.command.id === id)) l.propose(cmd);
+      if (l !== null && !l.log.entries().some((e) => e.command.kind === "set" && e.command.id === id)) l.propose(cmd);
       return c.upNodes().every((n) => n.kv.get(key) === value);
     }, 10_000),
     `${key}=${value} never applied everywhere`,
@@ -75,7 +75,7 @@ describe("log replication", () => {
     const leader = electLeader(c);
     for (let i = 0; i < 20; i++) assert.ok(leader.propose(set("x", String(i))).ok);
     waitApplied(c, "x", "19");
-    const logs = c.upNodes().map((n) => JSON.stringify(n.log));
+    const logs = c.upNodes().map((n) => JSON.stringify(n.log.entries()));
     assert.equal(new Set(logs).size, 1);
   });
 
@@ -158,7 +158,7 @@ describe("network partitions", () => {
     waitApplied(c, "winner", "y");
     assert.equal(old.role, "follower");
     assert.ok(c.upNodes().every((n) => !n.kv.has("doomed")));
-    assert.ok(c.upNodes().every((n) => !n.log.some((e) => e.command.kind === "set" && e.command.key === "doomed")));
+    assert.ok(c.upNodes().every((n) => !n.log.entries().some((e) => e.command.kind === "set" && e.command.key === "doomed")));
   });
 
   it("makes no progress without a majority, then recovers", () => {
@@ -187,7 +187,7 @@ describe("determinism", () => {
         c.propose(write("d", String(i)));
         if (i === 4) c.crash((c.leader() ?? c.upNodes()[0] as RaftNode).id);
       }
-      return JSON.stringify([lines, c.ids.map((id) => c.logOf(id))]);
+      return JSON.stringify([lines, c.ids.map((id) => c.logOf(id).entries())]);
     };
     assert.equal(run(), run());
   });

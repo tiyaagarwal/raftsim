@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { runChaos } from "../src/chaos.ts";
 import { InvariantViolation, SafetyChecker } from "../src/invariants.ts";
+import { RaftLog } from "../src/log.ts";
 import type { Entry } from "../src/raft.ts";
 
 const set = (term: number, id: string): Entry => ({ term, command: { kind: "set", key: "k", value: id, id } });
@@ -9,14 +10,14 @@ const set = (term: number, id: string): Entry => ({ term, command: { kind: "set"
 describe("SafetyChecker", () => {
   it("flags two leaders in one term", () => {
     const c = new SafetyChecker();
-    c.leaderElected(1, 3, []);
-    assert.throws(() => c.leaderElected(2, 3, []), (e: unknown) => e instanceof InvariantViolation && e.invariant === "ElectionSafety");
+    c.leaderElected(1, 3, new RaftLog());
+    assert.throws(() => c.leaderElected(2, 3, new RaftLog()), (e: unknown) => e instanceof InvariantViolation && e.invariant === "ElectionSafety");
   });
 
   it("flags a leader missing a committed entry", () => {
     const c = new SafetyChecker();
     c.entryCommitted(1, 1, set(1, "a"));
-    assert.throws(() => c.leaderElected(2, 2, [set(2, "b")]), /LeaderCompleteness/);
+    assert.throws(() => c.leaderElected(2, 2, new RaftLog([set(2, "b")])), /LeaderCompleteness/);
   });
 
   it("flags two different entries committed at one index", () => {
@@ -38,11 +39,11 @@ describe("SafetyChecker", () => {
   it("flags logs that agree on a term but differ below it", () => {
     const c = new SafetyChecker();
     const logs = new Map([
-      [1, [set(1, "a"), set(2, "x")]],
-      [2, [set(1, "b"), set(2, "x")]],
+      [1, new RaftLog([set(1, "a"), set(2, "x")])],
+      [2, new RaftLog([set(1, "b"), set(2, "x")])],
     ]);
     assert.throws(() => c.checkLogs(logs), /LogMatching/);
-    c.checkLogs(new Map([[1, [set(1, "a"), set(2, "x")]], [2, [set(1, "a"), set(3, "y")]]]));
+    c.checkLogs(new Map([[1, new RaftLog([set(1, "a"), set(2, "x")])], [2, new RaftLog([set(1, "a"), set(3, "y")])]]));
   });
 });
 

@@ -3,6 +3,7 @@
  * crashes with persistent storage, partitions, and an online safety checker.
  */
 import { SafetyChecker } from "./invariants.ts";
+import { RaftLog } from "./log.ts";
 import {
   DEFAULT_RAFT_CONFIG,
   RaftNode,
@@ -68,7 +69,7 @@ export class Cluster {
     this.#trace = opts.trace;
     this.ids = Array.from({ length: opts.size }, (_, i) => i + 1);
     for (const id of this.ids) {
-      this.#storage.set(id, { currentTerm: 0, votedFor: null, log: [] });
+      this.#storage.set(id, { currentTerm: 0, votedFor: null, log: new RaftLog() });
       this.#startNode(id);
     }
   }
@@ -105,7 +106,7 @@ export class Cluster {
   }
 
   /** Persistent log of a node, readable even while it is down. */
-  logOf(id: NodeId): readonly Entry[] {
+  logOf(id: NodeId): RaftLog {
     return (this.#storage.get(id) as PersistentState).log;
   }
 
@@ -162,7 +163,7 @@ export class Cluster {
   }
 
   checkLogs(): void {
-    const logs = new Map<NodeId, readonly Entry[]>();
+    const logs = new Map<NodeId, RaftLog>();
     for (const id of this.ids) logs.set(id, this.logOf(id));
     this.checker.checkLogs(logs);
   }

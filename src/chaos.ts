@@ -177,10 +177,10 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     if (leader === null) return false;
     // A write accepted by a leader that is then deposed may be discarded
     // (it was never committed), so a client must retry against the new leader.
-    const inLog = leader.log.some((e) => e.command.kind === "set" && e.command.id === finalId);
+    const inLog = leader.log.entries().some((e) => e.command.kind === "set" && e.command.id === finalId);
     // A leader also needs an entry of its own term before it can commit or
     // serve reads; the unsafe commit mode appends no no-op, so write again.
-    if (!inLog || leader.log.at(-1)?.term !== leader.term) {
+    if (!inLog || leader.log.lastTerm !== leader.term) {
       leader.propose({ kind: "set", key: "final", value: finalId, id: finalId });
       return false;
     }
@@ -212,7 +212,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   // ...and no committed entry may have been lost anywhere.
   for (const [index, entry] of cluster.checker.committed) {
     for (const id of cluster.ids) {
-      const mine = cluster.logOf(id)[index - 1];
+      const mine = cluster.logOf(id).get(index);
       if (mine === undefined || !sameEntry(mine, entry)) {
         throw new LivenessFailure(`node ${id} lost committed index ${index}`);
       }

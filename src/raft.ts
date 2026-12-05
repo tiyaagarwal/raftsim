@@ -8,6 +8,7 @@
  */
 import { InvariantViolation } from "./invariants.ts";
 import { KvStore } from "./kv.ts";
+import type { RaftLog } from "./log.ts";
 import type { Cancel } from "./sim.ts";
 
 export type NodeId = number;
@@ -45,7 +46,7 @@ export interface Entry {
 export interface PersistentState {
   currentTerm: number;
   votedFor: NodeId | null;
-  log: Entry[];
+  log: RaftLog;
 }
 
 export interface RequestVote {
@@ -94,7 +95,7 @@ export interface Host {
   random(): number;
   send(to: NodeId, msg: Message): void;
   setTimer(delay: number, fn: () => void): Cancel;
-  onLeader?(node: NodeId, term: number, log: readonly Entry[]): void;
+  onLeader?(node: NodeId, term: number, log: RaftLog): void;
   onCommit?(node: NodeId, index: number, entry: Entry): void;
   onApply?(node: NodeId, index: number, entry: Entry): void;
 }
@@ -206,11 +207,11 @@ export class RaftNode {
   get lastApplied(): number {
     return this.#lastApplied;
   }
-  get log(): readonly Entry[] {
+  get log(): RaftLog {
     return this.#state.log;
   }
   get lastLogIndex(): number {
-    return this.#state.log.length;
+    return this.#state.log.lastIndex;
   }
 
   // ---- lifecycle -----------------------------------------------------------
@@ -235,8 +236,7 @@ export class RaftNode {
   propose(command: Command): ProposeResult {
     if (this.#stopped || this.#role !== "leader") return { ok: false, leaderHint: this.#leaderId };
     const term = this.#state.currentTerm;
-    this.#state.log.push(Object.freeze({ term, command }));
-    const index = this.lastLogIndex;
+    const index = this.#state.log.append(Object.freeze({ term, command }));
     for (const peer of this.#peers) this.#sendAppend(peer);
     this.#advanceCommit();
     return { ok: true, index, term };
@@ -337,9 +337,9 @@ export class RaftNode {
             `node ${this.id} was asked to overwrite its committed index ${index}`,
           );
         }
-        s.log.length = index - 1; // truncate the conflicting suffix
+        s.log.truncateFrom(index); // drop the conflicting suffix
       }
-      s.log.push(entry);
+      s.log.append(entry);
     }
 
     const matchIndex = m.prevLogIndex + m.entries.length;
@@ -430,7 +430,7 @@ export class RaftNode {
     // earlier terms (it may only count replicas of current-term entries).
     // The unsafe mode skips it to reproduce the paper's figure-8 setup.
     if (!this.#config.unsafeCommitPreviousTerms) {
-      this.#state.log.push(Object.freeze({ term: this.#state.currentTerm, command: { kind: "noop" } as const }));
+      this.#state.log.append(Object.freeze({ term: this.#state.currentTerm, command: { kind: "noop" } as const }));
     }
     this.#host.onLeader?.(this.id, this.#state.currentTerm, this.#state.log);
     this.#broadcastAppend();
@@ -457,7 +457,7 @@ export class RaftNode {
       leader: this.id,
       prevLogIndex,
       prevLogTerm: this.#termAt(prevLogIndex),
-      entries: this.#state.log.slice(prevLogIndex, prevLogIndex + this.#config.maxBatch),
+      entries: this.#state.log.slice(next, this.#config.maxBatch),
       leaderCommit: this.#commitIndex,
       readRound: this.#readRound,
     });
@@ -479,12 +479,12 @@ export class RaftNode {
   #setCommitIndex(index: number): void {
     if (index <= this.#commitIndex) return;
     for (let i = this.#commitIndex + 1; i <= index; i++) {
-      this.#host.onCommit?.(this.id, i, this.#state.log[i - 1] as Entry);
+      this.#host.onCommit?.(this.id, i, this.#state.log.get(i) as Entry);
     }
     this.#commitIndex = index;
     while (this.#lastApplied < this.#commitIndex) {
       this.#lastApplied++;
-      const entry = this.#state.log[this.#lastApplied - 1] as Entry;
+      const entry = this.#state.log.get(this.#lastApplied) as Entry;
       this.kv.apply(entry.command);
       this.#host.onApply?.(this.id, this.#lastApplied, entry);
     }
@@ -523,7 +523,7 @@ export class RaftNode {
   // ---- helpers -------------------------------------------------------------
 
   #termAt(index: number): number {
-    return index === 0 ? 0 : (this.#state.log[index - 1]?.term ?? -1);
+    return this.#state.log.termAt(index) ?? -1;
   }
 
   #majority(): number {
