@@ -78,14 +78,14 @@ describe("chaos", () => {
   });
 
   it("catches the figure-8 bug when previous-term commits are allowed", () => {
-    // Seed 84 is a known reproduction: an entry from term 32 is "committed" by
-    // replica count, then a node holding a conflicting term-43 entry wins term 47.
+    // Seed 2425 is a known reproduction: an entry from term 1 is "committed" by
+    // replica count, then a node holding a conflicting term-2 entry wins term 7.
     assert.throws(
-      () => runChaos({ seed: 84, raft: { unsafeCommitPreviousTerms: true } }),
+      () => runChaos({ seed: 2425, raft: { unsafeCommitPreviousTerms: true } }),
       (e: unknown) => e instanceof InvariantViolation && e.invariant === "LeaderCompleteness",
     );
     // The same schedule is safe with the real commit rule.
-    assert.doesNotThrow(() => runChaos({ seed: 84 }));
+    assert.doesNotThrow(() => runChaos({ seed: 2425 }));
   });
 });
 

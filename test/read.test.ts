@@ -50,6 +50,28 @@ describe("ReadIndex reads", () => {
     assert.equal(leader.lastLogIndex, length);
   });
 
+  it("batches reads that arrive while a round is outstanding", () => {
+    const { c, leader } = setup();
+    write(c, "a");
+    const before = c.messagesSent;
+    const calls = Array.from({ length: 100 }, () => read(leader));
+    assert.equal(c.messagesSent - before, 4, "only the first read may start a round straight away");
+    c.runFor(200);
+    assert.ok(calls.every((x) => x.length === 1 && x[0]?.value === "a"));
+    assert.ok(c.messagesSent - before < 80, `${c.messagesSent - before} messages for 100 reads`);
+  });
+
+  it("does not let a read ride on a round that started before it arrived", () => {
+    const { c, leader: old } = setup();
+    write(c, "a");
+    const early = read(old); // starts a round
+    isolate(c, old);
+    const late = read(old);
+    c.runFor(2_000);
+    assert.equal(late.length, 0);
+    assert.equal(early.length, 0);
+  });
+
   it("is refused by a follower, which names the leader", () => {
     const { c, leader } = setup();
     const follower = c.upNodes().find((n) => n.id !== leader.id) as RaftNode;
