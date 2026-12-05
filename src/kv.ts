@@ -17,6 +17,20 @@ import type { Command } from "./raft.ts";
 
 export type ApplyOutcome = "applied" | "duplicate" | "noop";
 
+/**
+ * Everything a KvStore holds, in canonical (sorted) order, so equal stores
+ * give equal snapshots. The session table is included: a replica built from a
+ * snapshot without it would apply a retried request a second time.
+ */
+export interface KvSnapshot {
+  readonly data: readonly (readonly [string, string])[];
+  readonly sessions: readonly (readonly [string, number])[];
+}
+
+function sortedByKey<V>(map: ReadonlyMap<string, V>): [string, V][] {
+  return [...map].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 export class KvStore {
   readonly #data = new Map<string, string>();
   /** client id -> highest sequence number applied */
@@ -56,6 +70,18 @@ export class KvStore {
 
   /** Canonical, order-independent view of the contents, for comparing replicas. */
   entries(): [string, string][] {
-    return [...this.#data].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return sortedByKey(this.#data);
+  }
+
+  snapshot(): KvSnapshot {
+    return { data: this.entries(), sessions: sortedByKey(this.#sessions) };
+  }
+
+  /** Replace the whole store with the contents of a snapshot. */
+  restore(snapshot: KvSnapshot): void {
+    this.#data.clear();
+    this.#sessions.clear();
+    for (const [key, value] of snapshot.data) this.#data.set(key, value);
+    for (const [client, seq] of snapshot.sessions) this.#sessions.set(client, seq);
   }
 }
