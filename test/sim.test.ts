@@ -68,3 +68,41 @@ describe("Simulator", () => {
     assert.throws(() => new Simulator().schedule(-1, () => {}), RangeError);
   });
 });
+
+describe("Simulator against a sorted list", () => {
+  it("runs random schedules, with cancellations and nested events, in (time, insertion) order", () => {
+    for (let seed = 1; seed <= 500; seed++) {
+      const rng = new Rng(seed);
+      const sim = new Simulator();
+      const scheduled: { id: number; time: number; cancel: () => void; cancelled: boolean }[] = [];
+      const ran: number[] = [];
+      const add = (depth: number): void => {
+        const id = scheduled.length;
+        const delay = rng.int(0, 20);
+        const cancel = sim.schedule(delay, () => {
+          ran.push(id);
+          if (depth < 2 && rng.chance(0.3)) add(depth + 1);
+          if (rng.chance(0.2)) kill();
+        });
+        scheduled.push({ id, time: sim.now + delay, cancel, cancelled: false });
+      };
+      const kill = (): void => {
+        const victim = rng.pick(scheduled);
+        if (!ran.includes(victim.id)) victim.cancelled = true;
+        victim.cancel();
+      };
+      for (let i = rng.int(1, 60); i > 0; i--) add(0);
+      for (let i = rng.int(0, 10); i > 0; i--) kill();
+      for (let t = 0; t <= 100; t += rng.int(1, 15)) sim.runUntil(t);
+      sim.runUntil(200);
+      // Sorting by time is stable and ids are handed out in insertion order.
+      const expected = scheduled
+        .filter((e) => !e.cancelled)
+        .sort((a, b) => a.time - b.time)
+        .map((e) => e.id);
+      assert.deepEqual(ran, expected, `seed ${seed}`);
+      assert.equal(sim.processed, ran.length);
+      assert.equal(sim.pending, 0);
+    }
+  });
+});
