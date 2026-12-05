@@ -8,10 +8,10 @@ Every run is driven by one seed. The simulator controls the clock, the network a
 
 ```
 $ npm run fuzz -- --seeds 10000
-10000 seeds in 26.9s: 10000 passed, 0 failed
-  totals: 77152 leader terms, 1389264 committed entries, 62149 crashes, 57870 partitions, 41194910 messages
-  clients: 470473 requests acknowledged exactly once, 215278 retried proposals
-  linearizability: 925855 client operations checked, including 273365 reads
+10000 seeds in 44.5s: 10000 passed, 0 failed
+  totals: 76977 leader terms, 1387423 committed entries, 62126 crashes, 57828 partitions, 40385585 messages
+  clients: 470497 requests acknowledged exactly once, 215927 retried proposals
+  linearizability: 924705 client operations checked, including 272654 reads
 ```
 
 (Measured on an Apple Silicon Mac with Node 24.)
@@ -43,6 +43,22 @@ $ node bin/fuzz.ts --seeds 1 --snapshot-threshold 10 --unsafe-snapshots
 seed 1: FAIL SnapshotIntegrity violated: node 4 loaded a snapshot at index 11 that differs
         from replaying the committed log
 ```
+
+**Availability extensions** ([`src/raft.ts`](src/raft.ts)). All three are from the Raft thesis. PreVote and CheckQuorum are off unless configured.
+- **PreVote** (section 9.6): before raising its term, a node asks whether a majority would vote for it. Nodes that have heard from a leader recently say no, so a node returning from a partition can't depose a working leader just by having counted up its term.
+- **CheckQuorum**: a leader that hasn't heard from a majority for an election timeout steps down and fails its pending reads.
+- **Leadership transfer** (section 3.10): `transferLeadership(target)` stops accepting writes, brings the target up to date and sends it `TimeoutNow`. It gives up after an election timeout if the target never takes over.
+
+Measured over the same 10,000 seeds:
+
+| Options | Leader terms | Committed entries | Client re-proposals |
+|---|---|---|---|
+| none | 76,977 | 1,387,423 | 215,927 |
+| `--pre-vote` | 54,982 | 1,412,124 | 228,603 |
+| `--check-quorum` | 81,692 | 1,270,863 | 84,507 |
+| `--pre-vote --check-quorum` | 63,522 | 1,269,687 | 82,696 |
+
+PreVote cuts the number of terms by 29%. CheckQuorum cuts re-proposals by 61%, because clients stop reaching leaders that can no longer commit, but in this scenario it also commits 8% fewer entries. The background writes in the chaos run are not retried, so one that finds no leader is simply never made, which is one likely contributor; I haven't isolated the cause. All four configurations pass all 10,000 seeds, as does a run with transfers, PreVote, CheckQuorum and compaction together (54,929 transfers started).
 
 **Simulator** ([`src/sim.ts`](src/sim.ts), [`src/cluster.ts`](src/cluster.ts))
 - A discrete-event scheduler on a binary heap, with FIFO tie-breaking for determinism
@@ -107,11 +123,13 @@ Requires Node.js 22.18 or newer.
 
 ```bash
 npm install          # dev dependencies only: typescript, @types/node
-npm test             # unit, integration and 300+ seed chaos tests
+npm test             # 104 unit, integration, property and chaos tests
 npm run typecheck
 npm run fuzz -- --seeds 5000 --from 1          # broad search
 npm run fuzz -- --seed 2425 --unsafe --trace     # replay one run with an event trace
 npm run fuzz -- --snapshot-threshold 5           # compact aggressively
+npm run fuzz -- --pre-vote --check-quorum --transfers
+npm run coverage                                 # tests with the coverage thresholds CI enforces
 npm run fuzz -- --readers 6 --unsafe-reads     # reads without the leadership check
 npm run fuzz -- --clients 8 --no-sessions      # show what retries do without sessions
 npm run fuzz -- --size 7 --ticks 50000         # bigger cluster, longer runs
@@ -150,6 +168,7 @@ Membership changes. They're planned for this week; see [PLAN.md](PLAN.md).
 
 - Followers don't serve reads.
 - A snapshot travels in a single message. A real transport would send it in chunks.
+- The simulated persistent state is updated atomically. A real implementation has to order the snapshot and log writes on disk so that a crash between them is recoverable.
 - Checking linearizability is NP-complete. It's fast on the register histories the chaos runs produce, but on adversarial histories the checker gives up after a million search states per key and says so.
 - Sessions are never expired, so the session table grows with the number of distinct clients.
 
