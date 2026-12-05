@@ -150,6 +150,9 @@ export interface RaftConfig {
   readonly unsafeSnapshotWithoutSessions: boolean;
 }
 
+/** How long a leader waits for a snapshot to be acknowledged before sending it again. */
+const SNAPSHOT_RETRY_HEARTBEATS = 4;
+
 export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   electionTimeoutMin: 150,
   electionTimeoutMax: 300,
@@ -198,6 +201,8 @@ export class RaftNode {
   #lastApplied = 0;
   #votes = new Set<NodeId>();
   #readRound = 0;
+  /** peers with a snapshot on the way -> heartbeats left before it is presumed lost */
+  readonly #snapshotInFlight = new Map<NodeId, number>();
   #pendingReads: PendingRead[] = [];
   /** peer -> highest read round it has echoed in the current term */
   readonly #ackedRound = new Map<NodeId, number>();
@@ -414,6 +419,7 @@ export class RaftNode {
     const match = this.#matchIndex.get(m.from) ?? 0;
     const next = this.#nextIndex.get(m.from) ?? this.lastLogIndex + 1;
     if (m.success) {
+      if (m.matchIndex >= this.#state.log.snapshotIndex) this.#snapshotInFlight.delete(m.from);
       if (m.matchIndex > match) {
         this.#matchIndex.set(m.from, m.matchIndex);
         this.#nextIndex.set(m.from, Math.max(next, m.matchIndex + 1));
@@ -425,7 +431,9 @@ export class RaftNode {
     // Rejected: back off, but never below what the follower is known to hold.
     const backedOff = Math.max(match + 1, Math.min(next - 1, m.hint > 0 ? m.hint : next - 1), 1);
     this.#nextIndex.set(m.from, backedOff);
-    this.#sendAppend(m.from);
+    // Answering a rejection while a snapshot is on its way would only ping-pong.
+    const awaitingSnapshot = backedOff < this.#state.log.firstIndex && this.#snapshotInFlight.has(m.from);
+    if (!awaitingSnapshot) this.#sendAppend(m.from);
     this.#serveReads();
   }
 
@@ -476,6 +484,7 @@ export class RaftNode {
       this.#matchIndex.set(peer, 0);
       this.#ackedRound.set(peer, 0);
     }
+    this.#snapshotInFlight.clear();
     // A no-op in the new term lets the leader commit entries left over from
     // earlier terms (it may only count replicas of current-term entries).
     // The unsafe mode skips it to reproduce the paper's figure-8 setup.
@@ -494,7 +503,9 @@ export class RaftNode {
     this.#heartbeatTimer?.();
     this.#heartbeatTimer = this.#setTimer(this.#config.heartbeatInterval, () => {
       this.#heartbeatTimer = null;
-      if (this.#role === "leader") this.#broadcastAppend();
+      if (this.#role !== "leader") return;
+      this.#expireSnapshots();
+      this.#broadcastAppend();
     });
   }
 
@@ -502,6 +513,10 @@ export class RaftNode {
     const next = this.#nextIndex.get(peer) ?? this.lastLogIndex + 1;
     const { log, snapshot } = this.#state;
     if (next < log.firstIndex && snapshot !== null) {
+      // Snapshots are large: don't send another while one may still arrive.
+      // An empty append keeps the follower from timing out in the meantime.
+      if (this.#snapshotInFlight.has(peer)) return this.#sendEntries(peer, log.firstIndex, 0);
+      this.#snapshotInFlight.set(peer, SNAPSHOT_RETRY_HEARTBEATS);
       this.#host.send(peer, {
         type: "InstallSnapshot",
         term: this.#state.currentTerm,
@@ -513,6 +528,10 @@ export class RaftNode {
       });
       return;
     }
+    this.#sendEntries(peer, next, this.#config.maxBatch);
+  }
+
+  #sendEntries(peer: NodeId, next: number, limit: number): void {
     const prevLogIndex = next - 1;
     this.#host.send(peer, {
       type: "AppendEntries",
@@ -520,10 +539,17 @@ export class RaftNode {
       leader: this.id,
       prevLogIndex,
       prevLogTerm: this.#termAt(prevLogIndex),
-      entries: this.#state.log.slice(next, this.#config.maxBatch),
+      entries: this.#state.log.slice(next, limit),
       leaderCommit: this.#commitIndex,
       readRound: this.#readRound,
     });
+  }
+
+  #expireSnapshots(): void {
+    for (const [peer, left] of this.#snapshotInFlight) {
+      if (left > 1) this.#snapshotInFlight.set(peer, left - 1);
+      else this.#snapshotInFlight.delete(peer);
+    }
   }
 
   #advanceCommit(): void {
