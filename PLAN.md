@@ -30,13 +30,15 @@ each one checked by the simulator, with measured results in the README.
   - [x] ReadIndex (section 6.4 of the Raft thesis): leader confirms leadership with a heartbeat round before serving
   - [x] client history recording and a linearizability checker for the KV register model
   - [x] chaos runs reads; checker validates the whole history per seed
-- [ ] Sat 12-05: log compaction and snapshots
-  - [ ] log with an offset (`snapshotIndex`/`snapshotTerm`), all index math through it
-  - [ ] state-machine snapshot including the session table
-  - [ ] InstallSnapshot RPC (single message; the simulator has no MTU)
-  - [ ] invariants and Log Matching that understand compacted prefixes
-  - [ ] chaos with aggressive compaction thresholds; restart from snapshot
-  - [ ] unit tests: lagging follower caught up by snapshot, crash during catch-up
+- [x] Sat 12-05: log compaction and snapshots
+  - [x] log with an offset (`snapshotIndex`/`snapshotTerm`), all index math through it
+  - [x] state-machine snapshot including the session table
+  - [x] InstallSnapshot RPC (single message; the simulator has no MTU), one in flight per follower
+  - [x] invariants and Log Matching that understand compacted prefixes; snapshot integrity check
+  - [x] chaos with aggressive compaction thresholds; restart from snapshot
+  - [x] unit tests: lagging follower caught up by snapshot, crash during catch-up
+- [x] Sat 12-05, pulled from Stretch: read batching, PreVote, CheckQuorum, leadership
+      transfer, property tests (log, event queue, snapshots), coverage gate in CI
 - [ ] Sun 12-06: membership changes, benchmarks, docs
   - [ ] single-server membership changes (thesis section 4.1), one change in flight at a time
   - [ ] chaos adds/removes nodes; Election Safety checked per configuration
@@ -45,12 +47,17 @@ each one checked by the simulator, with measured results in the README.
 
 ## Stretch
 
-- Batch concurrent reads into one heartbeat round
+Sunday needs at least 20 commits, so these follow the milestone above:
+
+- Learners (non-voting members) that catch up before they are given a vote
 - Session expiry, so the session table stays bounded (needs a deterministic
   expiry rule driven by log entries, not local clocks)
 - Leader leases for reads without a round trip (with a bounded clock-drift model)
-- PreVote and CheckQuorum to stop a partitioned node disrupting the cluster
-- Leadership transfer (TimeoutNow)
 - Test-case minimisation: shrink a failing seed's fault schedule to the fewest events
-- Property tests for the PRNG, heap and log-offset arithmetic
-- Coverage report in CI
+- Chunked snapshot transfer
+- Asymmetric (one-way) partitions and per-link delays in the simulator
+- Clock skew: per-node timer rate in the simulator
+- Fsync model: crash between persisting and replying loses unflushed writes
+- Find out why CheckQuorum commits fewer entries in the chaos scenario
+- Metrics: elections, leaderless time and commit latency distribution per run
+- `examples/` scripts: partition walkthrough, snapshot catch-up, leadership transfer
