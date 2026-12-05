@@ -32,6 +32,8 @@ export interface ChaosOptions {
    * exactly-once check catches double-applied retries.
    */
   readonly unsafeNoSessions?: boolean;
+  /** Also ask the leader to hand over to a random node now and then. */
+  readonly transfers?: boolean;
   readonly trace?: (line: string) => void;
 }
 
@@ -52,6 +54,8 @@ export interface ChaosReport {
   readonly installs: number;
   readonly crashes: number;
   readonly partitions: number;
+  /** Leadership transfers a leader agreed to start. */
+  readonly transfers: number;
   readonly messages: number;
 }
 
@@ -119,6 +123,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   let proposals = 0;
   let crashes = 0;
   let partitions = 0;
+  let transfers = 0;
   let writeId = 0;
   const clientRng = new Rng(opts.seed * 104_729 + 3);
   const history = new History();
@@ -167,6 +172,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
       partitions++;
     } else if (roll < 0.85) {
       cluster.heal();
+    } else if (opts.transfers === true) {
+      if (cluster.leader()?.transferLeadership(rng.pick(cluster.ids)) === true) transfers++;
     }
   }
 
@@ -241,6 +248,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     installs: cluster.installsDelivered,
     crashes,
     partitions,
+    transfers,
     messages: cluster.messagesSent,
   };
 }
