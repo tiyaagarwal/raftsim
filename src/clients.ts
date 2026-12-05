@@ -25,8 +25,8 @@ class RetriedWrite {
     const leader = cluster.leader();
     if (leader === null) return false;
     // Acknowledge once the request is applied on the leader the client reached.
-    const at = leader.log.findIndex((e) => e.command.kind !== "noop" && e.command.id === this.command.id);
-    if (at >= 0 && at < leader.lastApplied) return true;
+    const at = leader.log.entries().findIndex((e) => e.command.kind !== "noop" && e.command.id === this.command.id);
+    if (at >= 0 && leader.log.firstIndex + at <= leader.lastApplied) return true;
     if (leader.propose(this.command).ok) {
       if (this.#proposed) this.retries++;
       this.#proposed = true;

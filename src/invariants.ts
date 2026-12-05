@@ -5,6 +5,7 @@
  * and periodically hands it every node's log. Any violation throws
  * InvariantViolation immediately, so the failing seed points at the exact event.
  */
+import type { RaftLog } from "./log.ts";
 import type { Entry, NodeId } from "./raft.ts";
 
 export type Invariant =
@@ -51,14 +52,15 @@ export class SafetyChecker {
     this.#lastApplied.set(node, 0);
   }
 
-  leaderElected(node: NodeId, term: number, log: readonly Entry[]): void {
+  leaderElected(node: NodeId, term: number, log: RaftLog): void {
     const existing = this.leaders.get(term);
     if (existing !== undefined && existing !== node) {
       throw new InvariantViolation("ElectionSafety", `nodes ${existing} and ${node} both won term ${term}`);
     }
     this.leaders.set(term, node);
     for (const [index, entry] of this.committed) {
-      const mine = log[index - 1];
+      if (index <= log.snapshotIndex) continue; // compacted: only committed entries are ever folded away
+      const mine = log.get(index);
       if (mine === undefined || !sameEntry(mine, entry)) {
         throw new InvariantViolation(
           "LeaderCompleteness",
@@ -98,24 +100,26 @@ export class SafetyChecker {
 
   /**
    * Log Matching: if two logs hold an entry with the same index and term, the
-   * logs are identical up to and including that index.
+   * logs are identical up to and including that index. Only the range both
+   * logs still retain can be compared.
    */
-  checkLogs(logs: ReadonlyMap<NodeId, readonly Entry[]>): void {
+  checkLogs(logs: ReadonlyMap<NodeId, RaftLog>): void {
     const ids = [...logs.keys()];
     for (let x = 0; x < ids.length; x++) {
       for (let y = x + 1; y < ids.length; y++) {
-        const a = logs.get(ids[x] as NodeId) as readonly Entry[];
-        const b = logs.get(ids[y] as NodeId) as readonly Entry[];
+        const a = logs.get(ids[x] as NodeId) as RaftLog;
+        const b = logs.get(ids[y] as NodeId) as RaftLog;
+        const bottom = Math.max(a.snapshotIndex, b.snapshotIndex);
         // Find the highest index where the terms agree; everything at or below
         // it must then be identical (that also covers every lower agreeing index).
-        let top = Math.min(a.length, b.length);
-        while (top > 0 && a[top - 1]?.term !== b[top - 1]?.term) top--;
-        for (let i = 0; i < top; i++) {
-          if (!sameEntry(a[i] as Entry, b[i] as Entry)) {
+        let top = Math.min(a.lastIndex, b.lastIndex);
+        while (top > bottom && a.termAt(top) !== b.termAt(top)) top--;
+        for (let i = bottom + 1; i <= top; i++) {
+          if (!sameEntry(a.get(i) as Entry, b.get(i) as Entry)) {
             throw new InvariantViolation(
               "LogMatching",
-              `nodes ${ids[x]} and ${ids[y]} agree on term at index ${top} but differ at index ${i + 1} ` +
-                `(${describe(a[i])} vs ${describe(b[i])})`,
+              `nodes ${ids[x]} and ${ids[y]} agree on term at index ${top} but differ at index ${i} ` +
+                `(${describe(a.get(i))} vs ${describe(b.get(i))})`,
             );
           }
         }
