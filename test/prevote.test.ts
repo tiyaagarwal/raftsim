@@ -64,3 +64,49 @@ describe("PreVote", () => {
     assert.ok(pre < plain, `${pre} terms with PreVote, ${plain} without`);
   });
 });
+
+describe("CheckQuorum", () => {
+  /** Leave the leader with a single follower. */
+  function strand(c: Cluster, leader: RaftNode): void {
+    const friend = c.ids.find((id) => id !== leader.id) as number;
+    c.partition([leader.id, friend], c.ids.filter((id) => id !== leader.id && id !== friend));
+  }
+
+  it("makes a leader that lost its majority step down", () => {
+    const { c, leader } = setup({ checkQuorum: true });
+    strand(c, leader);
+    c.runFor(1_000);
+    assert.notEqual(leader.role, "leader");
+    assert.equal(leader.propose({ kind: "noop" }).ok, false);
+  });
+
+  it("without it, the stranded leader keeps believing it leads", () => {
+    const { c, leader } = setup({ checkQuorum: false });
+    strand(c, leader);
+    c.runFor(1_000);
+    assert.equal(leader.role, "leader");
+  });
+
+  it("fails reads waiting on a leader that steps down", () => {
+    const { c, leader } = setup({ checkQuorum: true });
+    strand(c, leader);
+    const results: boolean[] = [];
+    leader.read((r) => results.push(r.ok));
+    c.runFor(1_000);
+    assert.deepEqual(results, [false]);
+  });
+
+  it("leaves a healthy leader alone", () => {
+    const { c, leader } = setup({ checkQuorum: true });
+    c.runFor(20_000);
+    assert.equal(c.leader()?.id, leader.id);
+    assert.equal(leader.role, "leader");
+  });
+
+  it("keeps every invariant and recovers under chaos together with PreVote", () => {
+    for (let seed = 1; seed <= 150; seed++) {
+      runChaos({ seed, raft: { checkQuorum: true, preVote: true } });
+      runChaos({ seed, size: 3, raft: { checkQuorum: true, preVote: true, snapshotThreshold: 5 } });
+    }
+  });
+});

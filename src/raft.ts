@@ -162,6 +162,11 @@ export interface RaftConfig {
    */
   readonly preVote: boolean;
   /**
+   * Make a leader step down when a majority has stopped answering it, so it
+   * does not go on accepting requests that can never commit.
+   */
+  readonly checkQuorum: boolean;
+  /**
    * DELIBERATELY UNSAFE. Lets a leader commit entries from earlier terms by
    * counting replicas (and drops the election no-op that would otherwise mask
    * it), which the Raft paper (section 5.4.2, figure 8) shows can lose
@@ -194,6 +199,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   maxBatch: 64,
   snapshotThreshold: 0,
   preVote: false,
+  checkQuorum: false,
   unsafeCommitPreviousTerms: false,
   unsafeLocalReads: false,
   unsafeSnapshotWithoutSessions: false,
@@ -239,6 +245,9 @@ export class RaftNode {
   #preVotes: Set<NodeId> | null = null;
   /** Running while a leader has been heard from within the minimum election timeout. */
   #leaderLease: Cancel | null = null;
+  /** As leader: peers that have answered since the last quorum check. */
+  readonly #responsive = new Set<NodeId>();
+  #quorumTimer: Cancel | null = null;
   #readRound = 0;
   /** peers with a snapshot on the way -> heartbeats left before it is presumed lost */
   readonly #snapshotInFlight = new Map<NodeId, number>();
@@ -303,6 +312,7 @@ export class RaftNode {
     this.#electionTimer = null;
     this.#heartbeatTimer = null;
     this.#leaderLease?.();
+    this.#quorumTimer?.();
     // A crashed node answers nobody: its clients are left to time out.
     this.#pendingReads = [];
   }
@@ -486,6 +496,7 @@ export class RaftNode {
   #onAppendEntriesReply(m: AppendEntriesReply): void {
     if (this.#role !== "leader" || m.term !== this.#state.currentTerm) return;
     // Any reply in this term, even a log mismatch, accepts us as leader.
+    this.#responsive.add(m.from);
     this.#ackedRound.set(m.from, Math.max(m.readRound, this.#ackedRound.get(m.from) ?? 0));
     const match = this.#matchIndex.get(m.from) ?? 0;
     const next = this.#nextIndex.get(m.from) ?? this.lastLogIndex + 1;
@@ -559,6 +570,8 @@ export class RaftNode {
       this.#leaderId = null;
       this.#heartbeatTimer?.();
       this.#heartbeatTimer = null;
+      this.#quorumTimer?.();
+      this.#quorumTimer = null;
     }
     if (this.#electionTimer === null) this.#resetElectionTimer();
     if (wasLeader) this.#failReads();
@@ -583,7 +596,19 @@ export class RaftNode {
     }
     this.#host.onLeader?.(this.id, this.#state.currentTerm, this.#state.log);
     this.#broadcastAppend();
+    if (this.#config.checkQuorum) this.#scheduleQuorumCheck();
     this.#advanceCommit();
+  }
+
+  #scheduleQuorumCheck(): void {
+    this.#responsive.clear();
+    // The longest election timeout leaves room for several heartbeat round trips.
+    this.#quorumTimer = this.#setTimer(this.#config.electionTimeoutMax, () => {
+      if (this.#role !== "leader") return;
+      if (this.#responsive.size + 1 >= this.#majority()) return this.#scheduleQuorumCheck();
+      this.#leaderId = null;
+      this.#becomeFollower(this.#state.currentTerm);
+    });
   }
 
   // ---- replication ---------------------------------------------------------
