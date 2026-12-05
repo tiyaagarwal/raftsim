@@ -5,6 +5,7 @@
  * and periodically hands it every node's log. Any violation throws
  * InvariantViolation immediately, so the failing seed points at the exact event.
  */
+import { KvStore, type KvSnapshot } from "./kv.ts";
 import type { RaftLog } from "./log.ts";
 import type { Entry, NodeId } from "./raft.ts";
 
@@ -14,6 +15,7 @@ export type Invariant =
   | "LeaderCompleteness"
   | "StateMachineSafety"
   | "AppliedInOrder"
+  | "SnapshotIntegrity"
   | "ExactlyOnce"
   | "Linearizability";
 
@@ -47,7 +49,11 @@ export class SafetyChecker {
   readonly committed = new Map<number, Entry>();
   readonly #lastApplied = new Map<NodeId, number>();
 
-  /** A node (re)started with empty volatile state; it will re-apply from index 1. */
+  /** The state after applying committed entries 1..#referenceIndex, for checking snapshots. */
+  #reference = new KvStore();
+  #referenceIndex = 0;
+
+  /** A node (re)started with empty volatile state; it re-applies from index 1 unless it loads a snapshot. */
   nodeStarted(node: NodeId): void {
     this.#lastApplied.set(node, 0);
   }
@@ -96,6 +102,41 @@ export class SafetyChecker {
         `node ${node} applied ${describe(entry)} at index ${index}; committed entry is ${describe(committed)}`,
       );
     }
+  }
+
+  /**
+   * A node took, received or reloaded a snapshot that claims to be the state
+   * after applying entries 1..index. It must equal what replaying the
+   * committed entries gives, sessions included, and must not move the node's
+   * state machine backwards.
+   */
+  snapshotLoaded(node: NodeId, index: number, snapshot: KvSnapshot): void {
+    const last = this.#lastApplied.get(node) ?? 0;
+    if (index < last) {
+      throw new InvariantViolation("AppliedInOrder", `node ${node} loaded a snapshot at ${index} after applying ${last}`);
+    }
+    if (JSON.stringify(snapshot) !== JSON.stringify(this.#replayTo(index).snapshot())) {
+      throw new InvariantViolation(
+        "SnapshotIntegrity",
+        `node ${node} loaded a snapshot at index ${index} that differs from replaying the committed log`,
+      );
+    }
+    this.#lastApplied.set(node, index);
+  }
+
+  #replayTo(index: number): KvStore {
+    if (index < this.#referenceIndex) {
+      this.#reference = new KvStore();
+      this.#referenceIndex = 0;
+    }
+    while (this.#referenceIndex < index) {
+      const entry = this.committed.get(++this.#referenceIndex);
+      if (entry === undefined) {
+        throw new InvariantViolation("SnapshotIntegrity", `snapshot covers index ${this.#referenceIndex}, never committed`);
+      }
+      this.#reference.apply(entry.command);
+    }
+    return this.#reference;
   }
 
   /**

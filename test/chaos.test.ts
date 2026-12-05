@@ -36,6 +36,21 @@ describe("SafetyChecker", () => {
     assert.throws(() => c.entryApplied(1, 2, set(1, "zzz")), /StateMachineSafety/);
   });
 
+  it("accepts a snapshot only if it equals a replay of the committed entries", () => {
+    const c = new SafetyChecker();
+    c.entryCommitted(1, 1, set(1, "a"));
+    c.entryCommitted(1, 2, set(1, "b"));
+    c.nodeStarted(2);
+    c.snapshotLoaded(2, 2, { data: [["k", "b"]], sessions: [] });
+    c.entryCommitted(1, 3, set(1, "c"));
+    c.entryApplied(2, 3, set(1, "c")); // applying resumes after the snapshot
+    c.nodeStarted(3);
+    c.snapshotLoaded(3, 1, { data: [["k", "a"]], sessions: [] }); // an older index still replays correctly
+    assert.throws(() => c.snapshotLoaded(3, 2, { data: [["k", "a"]], sessions: [] }), /SnapshotIntegrity/);
+    assert.throws(() => c.snapshotLoaded(2, 1, { data: [["k", "a"]], sessions: [] }), /AppliedInOrder/);
+    assert.throws(() => c.snapshotLoaded(3, 9, { data: [], sessions: [] }), /never committed/);
+  });
+
   it("flags logs that agree on a term but differ below it", () => {
     const c = new SafetyChecker();
     const logs = new Map([
