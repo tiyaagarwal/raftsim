@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { KvStore } from "../src/kv.ts";
 import type { Command } from "../src/raft.ts";
+import { Rng } from "../src/rng.ts";
 
 const append = (key: string, value: string, client?: string, seq?: number): Command => ({
   kind: "append",
@@ -90,5 +91,34 @@ describe("KvStore", () => {
     const snapshot = kv.snapshot();
     kv.apply(append("a", "2", "c1", 2));
     assert.equal(JSON.stringify(snapshot), before);
+  });
+});
+
+describe("KvStore snapshots on random command streams", () => {
+  it("restoring at any cut point and replaying the rest matches a straight replay", () => {
+    let duplicates = 0;
+    for (let seed = 1; seed <= 1_000; seed++) {
+      const rng = new Rng(seed);
+      // Few clients and sequence numbers, so retries are common on both sides of the cut.
+      const commands = Array.from({ length: rng.int(1, 40) }, (_, i): Command => {
+        if (rng.chance(0.1)) return { kind: "noop" };
+        const client = `c${rng.int(0, 3)}`;
+        const seq = rng.int(1, 8);
+        const kind = rng.chance(0.5) ? "set" : "append";
+        const session = rng.chance(0.8) ? { session: { client, seq } } : {};
+        return { kind, key: `k${rng.int(0, 3)}`, value: `${i};`, id: `${i}`, ...session };
+      });
+      const straight = new KvStore();
+      for (const c of commands) if (straight.apply(c) === "duplicate") duplicates++;
+      const cut = rng.int(0, commands.length + 1);
+      const before = new KvStore();
+      for (const c of commands.slice(0, cut)) before.apply(c);
+      // Through JSON, as it would be on disk or on the wire.
+      const after = new KvStore();
+      after.restore(JSON.parse(JSON.stringify(before.snapshot())));
+      for (const c of commands.slice(cut)) after.apply(c);
+      assert.deepEqual(after.snapshot(), straight.snapshot(), `seed ${seed}, cut ${cut}`);
+    }
+    assert.ok(duplicates > 1_000);
   });
 });
