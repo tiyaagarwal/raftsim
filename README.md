@@ -4,7 +4,7 @@
 
 An implementation of the [Raft consensus algorithm](https://raft.github.io/raft.pdf) in TypeScript, tested by a **deterministic fault-injection simulator** in the style of FoundationDB's and TigerBeetle's simulation testing.
 
-Every run is driven by one seed. The simulator controls the clock, the network and the timers, so a failure found on seed `84` replays exactly, event for event, with `--seed 84 --trace`.
+Every run is driven by one seed. The simulator controls the clock, the network and the timers, so a failure found on seed `2425` replays exactly, event for event, with `--seed 2425 --trace`.
 
 ```
 $ npm run fuzz -- --seeds 10000
@@ -29,7 +29,7 @@ There are no runtime dependencies. It runs on Node's built-in TypeScript type st
 
 **Exactly-once client requests** ([`src/kv.ts`](src/kv.ts)). A client that times out can't tell a lost write from a slow one, so it retries, and both copies can end up committed. Each request carries a client id and a sequence number. The state machine remembers the highest number it has applied per client and skips anything at or below it (section 6.3 of the Raft thesis). The session table is replicated state, so every replica, including any future leader, skips the same duplicates. The chaos clients use `append`, not `set`, because a double-applied append changes the stored value and a double-applied set doesn't.
 
-**Linearizable reads** ([`src/raft.ts`](src/raft.ts)). Reading the leader's local state isn't safe: a leader cut off by a partition doesn't know it has been replaced, and will happily return old data. `read()` implements ReadIndex (section 6.4 of the Raft thesis). The leader waits until it has committed an entry of its own term, starts a heartbeat round, and answers only after a majority has echoed that round (or a later one). Nothing is written to the log. Rounds are numbered, so a delayed or duplicated reply to an older heartbeat can't confirm a newer read.
+**Linearizable reads** ([`src/raft.ts`](src/raft.ts)). Reading the leader's local state isn't safe: a leader cut off by a partition doesn't know it has been replaced, and will happily return old data. `read()` implements ReadIndex (section 6.4 of the Raft thesis). The leader waits until it has committed an entry of its own term, starts a heartbeat round, and answers only after a majority has echoed that round (or a later one). Nothing is written to the log. Rounds are numbered, so a delayed or duplicated reply to an older heartbeat can't confirm a newer read. Only one round is outstanding at a time: reads that arrive during it share the next one, so a burst of 100 reads costs two rounds rather than 100.
 
 **Simulator** ([`src/sim.ts`](src/sim.ts), [`src/cluster.ts`](src/cluster.ts))
 - A discrete-event scheduler on a binary heap, with FIFO tie-breaking for determinism
@@ -57,12 +57,12 @@ There are no runtime dependencies. It runs on Node's built-in TypeScript type st
 `RaftConfig.unsafeCommitPreviousTerms` reintroduces the classic bug from figure 8 of the Raft paper: a leader commits an old-term entry because it sees it on a majority of nodes. The fuzzer finds it:
 
 ```
-$ node bin/fuzz.ts --seed 84 --unsafe
-seed 84: FAIL LeaderCompleteness violated: node 4 won term 47 without committed index 141
-         (has append(log+=c1.8;)@t43, committed set(r1=q2=5)@t32)
+$ node bin/fuzz.ts --seed 2425 --unsafe
+seed 2425: FAIL LeaderCompleteness violated: node 2 won term 7 without committed index 13
+           (has append(log+=c1.1;)@t2, committed append(log+=c1.1;)@t1)
 ```
 
-An entry from term 32 was treated as committed. A node that never had it, but whose entry at that index came from a newer term (43), then won an election, so the "committed" write would have been overwritten. It's a rare interleaving: 8 of seeds 1 to 10,000 hit it (84, 635, 868, 2425, 4135, 7268, 8901, 9189). With the correct rule, the same seed passes. Both outcomes are covered in [`test/chaos.test.ts`](test/chaos.test.ts).
+An entry from term 1 was treated as committed. A node that never had it, but whose entry at that index came from a newer term (2), then won an election, so the "committed" write would have been overwritten. It's a rare interleaving: 5 of seeds 1 to 10,000 hit it (1180, 2425, 5851, 8814, 9189). With the correct rule, the same seed passes. Both outcomes are covered in [`test/chaos.test.ts`](test/chaos.test.ts).
 
 `--unsafe-reads` lets a leader answer reads without the heartbeat round. Stale reads are far more common than the figure-8 bug (2,203 of seeds 1 to 10,000), and the linearizability checker reports them:
 
@@ -96,7 +96,7 @@ npm install          # dev dependencies only: typescript, @types/node
 npm test             # unit, integration and 300+ seed chaos tests
 npm run typecheck
 npm run fuzz -- --seeds 5000 --from 1          # broad search
-npm run fuzz -- --seed 84 --unsafe --trace     # replay one run with an event trace
+npm run fuzz -- --seed 2425 --unsafe --trace     # replay one run with an event trace
 npm run fuzz -- --readers 6 --unsafe-reads     # reads without the leadership check
 npm run fuzz -- --clients 8 --no-sessions      # show what retries do without sessions
 npm run fuzz -- --size 7 --ticks 50000         # bigger cluster, longer runs
@@ -133,7 +133,6 @@ Log compaction and snapshots, and membership changes. They're planned for this w
 
 ## Limitations
 
-- Every `read()` starts its own heartbeat round. A production system would batch reads that arrive together.
 - Followers don't serve reads.
 - Checking linearizability is NP-complete. It's fast on the register histories the chaos runs produce, but on adversarial histories the checker gives up after a million search states per key and says so.
 - Sessions are never expired, so the session table grows with the number of distinct clients.

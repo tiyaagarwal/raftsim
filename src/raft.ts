@@ -288,9 +288,10 @@ export class RaftNode {
   read(done: ReadCallback): void {
     if (this.#stopped || this.#role !== "leader") return done({ ok: false, leaderHint: this.#leaderId });
     if (this.#config.unsafeLocalReads) return done({ ok: true, readIndex: this.#commitIndex });
-    this.#pendingReads.push({ round: ++this.#readRound, done });
-    this.#broadcastAppend();
-    this.#serveReads(); // a single-node cluster needs no replies
+    // A read must be confirmed by a round that starts after it arrives. While
+    // one is outstanding, later reads wait and share the next.
+    this.#pendingReads.push({ round: this.#readRound + 1, done });
+    this.#serveReads();
   }
 
   // ---- message handling ----------------------------------------------------
@@ -604,9 +605,17 @@ export class RaftNode {
 
   // ---- linearizable reads --------------------------------------------------
 
-  /** Answer every pending read whose leadership round a majority has confirmed. */
+  /**
+   * Answer every pending read whose leadership round a majority has confirmed,
+   * and start the next round once nothing is outstanding and reads are waiting.
+   */
   #serveReads(): void {
     if (this.#role !== "leader" || this.#pendingReads.length === 0) return;
+    const newest = (this.#pendingReads.at(-1) as PendingRead).round;
+    if (newest > this.#readRound && this.#roundConfirmed(this.#readRound)) {
+      this.#readRound++;
+      this.#broadcastAppend();
+    }
     // Until something from this term commits, the commit index may lag behind
     // writes that a previous leader already acknowledged.
     if (this.#termAt(this.#commitIndex) !== this.#state.currentTerm) return;
@@ -621,6 +630,7 @@ export class RaftNode {
   }
 
   #roundConfirmed(round: number): boolean {
+    if (round > this.#readRound) return false; // not started yet
     let acks = 1; // self
     for (const peer of this.#peers) if ((this.#ackedRound.get(peer) ?? 0) >= round) acks++;
     return acks >= this.#majority();
