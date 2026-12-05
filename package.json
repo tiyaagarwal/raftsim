@@ -10,6 +10,7 @@
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-coverage-lines=97 --test-coverage-branches=90 --test-coverage-functions=95 \"test/**/*.test.ts\"",
     "fuzz": "node bin/fuzz.ts",
     "check": "npm run typecheck && npm test"
   },
