@@ -47,7 +47,8 @@ export interface ClusterOptions {
 export class Cluster {
   readonly sim = new Simulator();
   readonly rng: Rng;
-  readonly ids: readonly NodeId[];
+  /** Every node that has ever been part of the cluster, including removed ones, in creation order. */
+  readonly ids: NodeId[];
   readonly checker = new SafetyChecker();
   readonly network: NetworkConfig;
   readonly raftConfig: RaftConfig;
@@ -71,7 +72,14 @@ export class Cluster {
     this.#trace = opts.trace;
     this.ids = Array.from({ length: opts.size }, (_, i) => i + 1);
     for (const id of this.ids) {
-      this.#storage.set(id, { currentTerm: 0, votedFor: null, log: new RaftLog(), snapshot: null });
+      this.#storage.set(id, {
+        currentTerm: 0,
+        votedFor: null,
+        log: new RaftLog(),
+        snapshot: null,
+        initialMembers: [...this.ids],
+        snapshotMembers: null,
+      });
       this.#startNode(id);
     }
   }
@@ -130,6 +138,32 @@ export class Cluster {
     return { ...leader.propose(command), node: leader.id };
   }
 
+  /**
+   * Bring up a new, empty node that knows nobody and cannot campaign. It joins
+   * the voting membership only when a leader commits a configuration naming it
+   * (`leader.addServer(id)`); until then it just receives replication.
+   */
+  spawn(): NodeId {
+    const id = Math.max(...this.ids) + 1;
+    this.ids.push(id);
+    this.#storage.set(id, {
+      currentTerm: 0,
+      votedFor: null,
+      log: new RaftLog(),
+      snapshot: null,
+      initialMembers: [],
+      snapshotMembers: null,
+    });
+    this.#startNode(id);
+    this.#log(`n${id} spawned`);
+    return id;
+  }
+
+  /** The membership according to the live leader, or null if there is none. */
+  members(): readonly NodeId[] | null {
+    return this.leader()?.members ?? null;
+  }
+
   crash(id: NodeId): void {
     const node = this.node(id);
     if (node === null) throw new Error(`node ${id} is already down`);
@@ -183,7 +217,7 @@ export class Cluster {
   // ---- internals -----------------------------------------------------------
 
   #startNode(id: NodeId): void {
-    const peers = this.ids.filter((p) => p !== id);
+    const peers = ((this.#storage.get(id) as PersistentState).initialMembers ?? []).filter((p) => p !== id);
     const node = new RaftNode(id, peers, this.#storage.get(id) as PersistentState, this.#host(id), this.raftConfig);
     this.#nodes.set(id, node);
     this.checker.nodeStarted(id);
