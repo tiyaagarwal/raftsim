@@ -49,7 +49,7 @@ export class Cluster {
   readonly rng: Rng;
   /** Every node that has ever been part of the cluster, including removed ones, in creation order. */
   readonly ids: NodeId[];
-  readonly checker = new SafetyChecker();
+  readonly checker: SafetyChecker;
   readonly network: NetworkConfig;
   readonly raftConfig: RaftConfig;
 
@@ -71,6 +71,7 @@ export class Cluster {
     this.#checkEvery = opts.checkEvery ?? 50;
     this.#trace = opts.trace;
     this.ids = Array.from({ length: opts.size }, (_, i) => i + 1);
+    this.checker = new SafetyChecker(this.ids);
     for (const id of this.ids) {
       this.#storage.set(id, {
         currentTerm: 0,
@@ -229,9 +230,9 @@ export class Cluster {
       random: () => this.rng.next(),
       send: (to, msg) => this.#send(id, to, msg),
       setTimer: (delay, fn) => this.sim.schedule(delay, fn),
-      onLeader: (node, term, log) => {
+      onLeader: (node, term, log, election) => {
         this.#log(`n${node} became leader of term ${term}`);
-        this.checker.leaderElected(node, term, log);
+        this.checker.leaderElected(node, term, log, election);
       },
       onCommit: (node, index, entry) => this.checker.entryCommitted(node, index, entry),
       onApply: (node, index, entry) => this.checker.entryApplied(node, index, entry),

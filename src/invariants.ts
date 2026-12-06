@@ -16,6 +16,7 @@ export type Invariant =
   | "StateMachineSafety"
   | "AppliedInOrder"
   | "SnapshotIntegrity"
+  | "ConfigSafety"
   | "ExactlyOnce"
   | "Linearizability";
 
@@ -46,12 +47,29 @@ function describe(e: Entry | undefined): string {
   return `${c.kind}(${c.key}${c.kind === "set" ? "=" : "+="}${c.value})@t${e.term}`;
 }
 
+/** How a node won: the configuration it counted under and who voted for it. */
+export interface Election {
+  readonly members: readonly NodeId[];
+  readonly votes: ReadonlySet<NodeId>;
+}
+
 export class SafetyChecker {
   /** term -> the one node that won it */
   readonly leaders = new Map<number, NodeId>();
   /** index -> the entry committed there (by anyone, ever) */
   readonly committed = new Map<number, Entry>();
   readonly #lastApplied = new Map<NodeId, number>();
+  /** The committed configurations in order, starting from the cluster's initial membership. */
+  readonly #configs: (readonly NodeId[])[];
+
+  constructor(initialMembers: readonly NodeId[] = []) {
+    this.#configs = [[...initialMembers].sort((a, b) => a - b)];
+  }
+
+  /** The latest configuration anyone has committed. */
+  get committedConfig(): readonly NodeId[] {
+    return this.#configs.at(-1) as readonly NodeId[];
+  }
 
   /** The state after applying committed entries 1..#referenceIndex, for checking snapshots. */
   #reference = new KvStore();
@@ -62,7 +80,22 @@ export class SafetyChecker {
     this.#lastApplied.set(node, 0);
   }
 
-  leaderElected(node: NodeId, term: number, log: RaftLog): void {
+  /**
+   * A node won the election of `term` with the votes in `election`. It must be a
+   * voter in the configuration it counted votes under, and a majority of that
+   * configuration must have voted for it.
+   */
+  leaderElected(node: NodeId, term: number, log: RaftLog, election?: Election): void {
+    if (election !== undefined) {
+      const { members, votes } = election;
+      const counted = [...votes].filter((v) => members.includes(v));
+      if (!members.includes(node) || counted.length < Math.floor(members.length / 2) + 1) {
+        throw new InvariantViolation(
+          "ConfigSafety",
+          `node ${node} won term ${term} with votes from [${[...votes].join(",")}] under configuration [${members.join(",")}]`,
+        );
+      }
+    }
     const existing = this.leaders.get(term);
     if (existing !== undefined && existing !== node) {
       throw new InvariantViolation("ElectionSafety", `nodes ${existing} and ${node} both won term ${term}`);
@@ -85,12 +118,32 @@ export class SafetyChecker {
     const prior = this.committed.get(index);
     if (prior === undefined) {
       this.committed.set(index, entry);
+      if (entry.command.kind === "config") this.#configCommitted(index, entry.command.members);
     } else if (!sameEntry(prior, entry)) {
       throw new InvariantViolation(
         "StateMachineSafety",
         `node ${node} committed ${describe(entry)} at index ${index}, but ${describe(prior)} was already committed there`,
       );
     }
+  }
+
+  /**
+   * Single-server changes are only safe because any majority of one
+   * configuration intersects any majority of the next one. That needs each
+   * committed configuration to differ from its predecessor by exactly one server.
+   */
+  #configCommitted(index: number, members: readonly NodeId[]): void {
+    const before = this.committedConfig;
+    const added = members.filter((m) => !before.includes(m));
+    const removed = before.filter((m) => !members.includes(m));
+    if (added.length + removed.length !== 1 || members.length === 0) {
+      throw new InvariantViolation(
+        "ConfigSafety",
+        `configuration [${members.join(",")}] committed at index ${index} follows [${before.join(",")}]: ` +
+          `+${added.length}/-${removed.length} servers instead of exactly one`,
+      );
+    }
+    this.#configs.push([...members]);
   }
 
   entryApplied(node: NodeId, index: number, entry: Entry): void {

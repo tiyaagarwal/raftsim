@@ -6,7 +6,7 @@
  * touches the network or draws randomness except through the Host interface.
  * That is what lets the simulator run it deterministically.
  */
-import { InvariantViolation } from "./invariants.ts";
+import { InvariantViolation, type Election } from "./invariants.ts";
 import { KvStore, type KvSnapshot } from "./kv.ts";
 import type { RaftLog } from "./log.ts";
 import type { Cancel } from "./sim.ts";
@@ -169,7 +169,7 @@ export interface Host {
   random(): number;
   send(to: NodeId, msg: Message): void;
   setTimer(delay: number, fn: () => void): Cancel;
-  onLeader?(node: NodeId, term: number, log: RaftLog): void;
+  onLeader?(node: NodeId, term: number, log: RaftLog, election?: Election): void;
   onCommit?(node: NodeId, index: number, entry: Entry): void;
   onApply?(node: NodeId, index: number, entry: Entry): void;
   /** The node's state machine was snapshotted, or replaced by a snapshot. */
@@ -210,6 +210,13 @@ export interface RaftConfig {
    */
   readonly unsafeLocalReads: boolean;
   /**
+   * DELIBERATELY UNSAFE. Accepts a membership change of any size, and while
+   * another is still uncommitted. Two majorities from successive configurations
+   * can then be disjoint. Exists so the configuration checker can be shown to
+   * catch it.
+   */
+  readonly unsafeMultiServerChanges: boolean;
+  /**
    * DELIBERATELY UNSAFE. Leaves the session table out of snapshots, so a
    * replica rebuilt from one would apply retried requests again. Exists only
    * so the snapshot integrity check can be shown to catch it.
@@ -231,6 +238,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   unsafeCommitPreviousTerms: false,
   unsafeLocalReads: false,
   unsafeSnapshotWithoutSessions: false,
+  unsafeMultiServerChanges: false,
 });
 
 export type Role = "follower" | "candidate" | "leader";
@@ -704,7 +712,10 @@ export class RaftNode {
     if (!this.#config.unsafeCommitPreviousTerms) {
       this.#state.log.append(Object.freeze({ term: this.#state.currentTerm, command: { kind: "noop" } as const }));
     }
-    this.#host.onLeader?.(this.id, this.#state.currentTerm, this.#state.log);
+    this.#host.onLeader?.(this.id, this.#state.currentTerm, this.#state.log, {
+      members: this.#members,
+      votes: this.#votes,
+    });
     this.#broadcastAppend();
     if (this.#config.checkQuorum) this.#scheduleQuorumCheck();
     this.#advanceCommit();
@@ -824,14 +835,15 @@ export class RaftNode {
     if (this.#stopped || this.#role !== "leader") return refuse("not-leader");
     if (this.#transfer !== null) return refuse("transferring");
     // Two changes at once could be decided by disjoint majorities.
-    if (this.#configIndex > this.#commitIndex) return refuse("in-progress");
+    const unsafe = this.#config.unsafeMultiServerChanges;
+    if (this.#configIndex > this.#commitIndex && !unsafe) return refuse("in-progress");
     // Until this term has committed something, the leader cannot know which
     // earlier configuration entry is really committed (thesis, section 4.1).
     if (this.#termAt(this.#commitIndex) !== this.#state.currentTerm) return refuse("not-ready");
     const next = [...new Set(members)].sort((a, b) => a - b);
     const added = next.filter((m) => !this.#members.includes(m));
     const removed = this.#members.filter((m) => !next.includes(m));
-    if (next.length === 0 || added.length + removed.length !== 1) return refuse("invalid");
+    if (next.length === 0 || (added.length + removed.length !== 1 && !unsafe)) return refuse("invalid");
     const term = this.#state.currentTerm;
     const index = this.#state.log.append(Object.freeze({ term, command: { kind: "config", members: next } as const }));
     this.#recomputeConfig();

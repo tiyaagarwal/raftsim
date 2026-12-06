@@ -145,3 +145,24 @@ describe("membership changes", () => {
     assert.deepEqual(c.node(late)?.members, [1, 2, 3, id, late]);
   });
 });
+
+describe("configuration safety checks", () => {
+  it("a committed change of two servers is reported", () => {
+    const { c, leader } = setup({ raft: { unsafeMultiServerChanges: true } });
+    const a = c.spawn();
+    const b = c.spawn();
+    assert.ok(leader.proposeConfig([1, 2, 3, a, b]).ok);
+    assert.throws(() => c.runFor(2_000), /ConfigSafety violated: configuration \[1,2,3,\d+,\d+\] committed at index \d+ follows \[1,2,3\]: \+2\/-0/);
+  });
+
+  it("allows the sequence of single-server changes that the same end state needs", () => {
+    const { c, leader } = setup();
+    const a = c.spawn();
+    const b = c.spawn();
+    assert.ok(leader.addServer(a).ok);
+    assert.ok(settled(c, [1, 2, 3, a]));
+    assert.ok((c.leader() as RaftNode).addServer(b).ok);
+    assert.ok(settled(c, [1, 2, 3, a, b]));
+    assert.deepEqual(c.checker.committedConfig, [1, 2, 3, a, b]);
+  });
+});
