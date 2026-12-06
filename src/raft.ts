@@ -182,6 +182,11 @@ export interface RaftConfig {
   readonly heartbeatInterval: number;
   /** Maximum entries per AppendEntries message. */
   readonly maxBatch: number;
+  /**
+   * How long a leader holds new entries to send them together, in ticks. 0 sends
+   * every proposal at once, which is the lowest latency and the most messages.
+   */
+  readonly batchDelay: number;
   /** Snapshot and compact once this many applied entries are held in the log; 0 never compacts. */
   readonly snapshotThreshold: number;
   /**
@@ -232,6 +237,7 @@ export const DEFAULT_RAFT_CONFIG: RaftConfig = Object.freeze({
   electionTimeoutMax: 300,
   heartbeatInterval: 50,
   maxBatch: 64,
+  batchDelay: 0,
   snapshotThreshold: 0,
   preVote: false,
   checkQuorum: false,
@@ -314,6 +320,8 @@ export class RaftNode {
   readonly #matchIndex = new Map<NodeId, number>();
   #electionTimer: Cancel | null = null;
   #heartbeatTimer: Cancel | null = null;
+  /** Pending flush of entries proposed since the last send, when `batchDelay` is set. */
+  #flushTimer: Cancel | null = null;
   #stopped = false;
 
   constructor(id: NodeId, peers: readonly NodeId[], state: PersistentState, host: Host, config: RaftConfig) {
@@ -321,6 +329,7 @@ export class RaftNode {
     if (config.electionTimeoutMin <= config.heartbeatInterval) {
       throw new Error("election timeout must exceed the heartbeat interval");
     }
+    if (config.batchDelay < 0) throw new Error("batch delay must not be negative");
     this.id = id;
     this.#initialMembers = [...(state.initialMembers ?? [id, ...peers])].sort((a, b) => a - b);
     this.#state = state;
@@ -374,6 +383,7 @@ export class RaftNode {
     this.#heartbeatTimer = null;
     this.#leaderLease?.();
     this.#quorumTimer?.();
+    this.#cancelFlush();
     this.#endTransfer();
     // A crashed node answers nobody: its clients are left to time out.
     this.#pendingReads = [];
@@ -387,7 +397,7 @@ export class RaftNode {
     if (this.#transfer !== null) return { ok: false, leaderHint: this.#transfer.target };
     const term = this.#state.currentTerm;
     const index = this.#state.log.append(Object.freeze({ term, command }));
-    for (const peer of this.#peers) this.#sendAppend(peer);
+    this.#replicate();
     this.#advanceCommit();
     return { ok: true, index, term };
   }
@@ -699,6 +709,7 @@ export class RaftNode {
       this.#heartbeatTimer = null;
       this.#quorumTimer?.();
       this.#quorumTimer = null;
+      this.#cancelFlush();
       this.#endTransfer();
     }
     if (this.#electionTimer === null) this.#resetElectionTimer();
@@ -743,7 +754,25 @@ export class RaftNode {
 
   // ---- replication ---------------------------------------------------------
 
+  /** Send what a client just proposed: now, or with whatever else arrives within `batchDelay`. */
+  #replicate(): void {
+    if (this.#config.batchDelay <= 0) {
+      for (const peer of this.#peers) this.#sendAppend(peer);
+      return;
+    }
+    this.#flushTimer ??= this.#setTimer(this.#config.batchDelay, () => {
+      this.#flushTimer = null;
+      if (this.#role === "leader") for (const peer of this.#peers) this.#sendAppend(peer);
+    });
+  }
+
+  #cancelFlush(): void {
+    this.#flushTimer?.();
+    this.#flushTimer = null;
+  }
+
   #broadcastAppend(): void {
+    this.#cancelFlush(); // the broadcast carries everything the flush would have
     for (const peer of this.#peers) this.#sendAppend(peer);
     this.#heartbeatTimer?.();
     this.#heartbeatTimer = this.#setTimer(this.#config.heartbeatInterval, () => {
