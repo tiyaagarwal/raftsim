@@ -25,6 +25,13 @@ export interface Session {
 
 export type Command =
   | { readonly kind: "noop" }
+  /**
+   * Replaces the cluster's voting membership (Raft thesis, chapter 4). Takes
+   * effect on every node as soon as the entry is in its log, committed or not.
+   * It may add or remove at most one voter relative to the configuration it
+   * follows, which is what keeps any two consecutive majorities overlapping.
+   */
+  | { readonly kind: "config"; readonly members: readonly NodeId[] }
   | {
       readonly kind: "set" | "append";
       readonly key: string;

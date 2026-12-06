@@ -54,7 +54,7 @@ export class KvStore {
   }
 
   apply(command: Command): ApplyOutcome {
-    if (command.kind === "noop") return "noop";
+    if (command.kind === "noop" || command.kind === "config") return "noop";
     const { session } = command;
     if (session !== undefined) {
       if (session.seq <= this.lastSeq(session.client)) return "duplicate";

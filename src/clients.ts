@@ -8,7 +8,7 @@ import type { History, Operation } from "./history.ts";
 import type { Command, RaftNode } from "./raft.ts";
 import type { Rng } from "./rng.ts";
 
-type Write = Exclude<Command, { kind: "noop" }>;
+type Write = Extract<Command, { kind: "set" | "append" }>;
 
 /** A write that is re-proposed on every attempt until the current leader has applied it. */
 class RetriedWrite {
@@ -37,7 +37,7 @@ class RetriedWrite {
     const { session } = this.command;
     // The session table survives compaction; the log entry may not.
     if (session !== undefined) return leader.kv.lastSeq(session.client) >= session.seq;
-    const at = leader.log.entries().findIndex((e) => e.command.kind !== "noop" && e.command.id === this.command.id);
+    const at = leader.log.entries().findIndex((e) => (e.command.kind === "set" || e.command.kind === "append") && e.command.id === this.command.id);
     return at >= 0 && leader.log.firstIndex + at <= leader.lastApplied;
   }
 }

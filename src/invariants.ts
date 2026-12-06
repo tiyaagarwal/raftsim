@@ -32,6 +32,9 @@ export class InvariantViolation extends Error {
 export function sameEntry(a: Entry, b: Entry): boolean {
   if (a.term !== b.term || a.command.kind !== b.command.kind) return false;
   if (a.command.kind === "noop" || b.command.kind === "noop") return true;
+  if (a.command.kind === "config" || b.command.kind === "config") {
+    return a.command.kind === "config" && b.command.kind === "config" && a.command.members.join() === b.command.members.join();
+  }
   return a.command.id === b.command.id && a.command.key === b.command.key && a.command.value === b.command.value;
 }
 
@@ -39,6 +42,7 @@ function describe(e: Entry | undefined): string {
   if (e === undefined) return "<missing>";
   const c = e.command;
   if (c.kind === "noop") return `noop@t${e.term}`;
+  if (c.kind === "config") return `config[${c.members.join(",")}]@t${e.term}`;
   return `${c.kind}(${c.key}${c.kind === "set" ? "=" : "+="}${c.value})@t${e.term}`;
 }
 
