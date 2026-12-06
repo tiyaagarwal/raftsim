@@ -114,3 +114,26 @@ export function measureThroughput(opts: BenchOptions, window = 32, duration = 5_
     messagesPerEntry: committed === 0 ? NaN : (cluster.messagesSent - startMessages) / committed,
   };
 }
+
+export interface BurstResult {
+  /** Ticks from the first proposal until the leader has committed all of them. */
+  readonly ticks: number;
+  /** Messages sent cluster-wide over that time, divided by entries. */
+  readonly messagesPerEntry: number;
+}
+
+/** Propose `count` writes back to back on an idle leader and wait for the last to commit. */
+export function measureBurst(opts: BenchOptions, count = 100): BurstResult {
+  const { cluster, leader } = stableCluster(opts);
+  const startMessages = cluster.messagesSent;
+  const start = cluster.now;
+  let last = 0;
+  for (let i = 0; i < count; i++) {
+    const r = leader.propose({ kind: "set", key: "k", value: "v", id: `burst${i}` });
+    if (!r.ok) throw new Error("leader refused a proposal");
+    last = r.index;
+  }
+  if (!cluster.runUntil(() => leader.commitIndex >= last, 60_000, 1)) throw new Error("burst never committed");
+  const ticks = cluster.now - start;
+  return { ticks, messagesPerEntry: (cluster.messagesSent - startMessages) / count };
+}

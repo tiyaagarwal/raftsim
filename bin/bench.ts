@@ -6,7 +6,7 @@
  *   node bin/bench.ts --only latency --seeds 5
  */
 import { parseArgs } from "node:util";
-import { measureCommitLatency, measureThroughput, type BenchOptions } from "../src/bench.ts";
+import { measureBurst, measureCommitLatency, measureThroughput, type BenchOptions } from "../src/bench.ts";
 
 const { values } = parseArgs({
   options: {
@@ -52,5 +52,14 @@ if (want("throughput")) {
   console.log();
   console.log("| Max entries per AppendEntries | Entries committed per 1000 ticks | Messages per entry |\n|---|---|---|");
   for (const maxBatch of [1, 4, 16, 64]) console.log(throughputRow(`${maxBatch}`, { size: 5, raft: { maxBatch } }));
+  console.log();
+}
+if (want("burst")) {
+  console.log("A burst of 100 writes proposed at once on a 5-server cluster\n");
+  console.log("| Batch delay (ticks) | Ticks until all committed | Messages per entry |\n|---|---|---|");
+  for (const batchDelay of [0, 2, 5, 10, 20]) {
+    const r = across({ size: 5, raft: { batchDelay } }, (o) => measureBurst(o));
+    console.log(`| ${batchDelay} | ${mean(r.map((x) => x.ticks)).toFixed(1)} | ${mean(r.map((x) => x.messagesPerEntry)).toFixed(2)} |`);
+  }
   console.log();
 }
