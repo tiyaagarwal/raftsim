@@ -201,3 +201,18 @@ describe("chaos with membership changes", () => {
     runChaos({ seed: 889, membership: true });
   });
 });
+
+describe("deliberately unsafe membership changes", () => {
+  it("are caught by the configuration checker within a handful of seeds", () => {
+    let caught = 0;
+    for (let seed = 1; seed <= 5; seed++) {
+      try {
+        runChaos({ seed, membership: true, raft: { unsafeMultiServerChanges: true } });
+      } catch (err) {
+        assert.ok(err instanceof InvariantViolation && err.invariant === "ConfigSafety", String(err));
+        caught++;
+      }
+    }
+    assert.equal(caught, 5);
+  });
+});

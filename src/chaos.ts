@@ -163,7 +163,10 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     const outside = cluster.ids.filter((id) => !members.includes(id));
     const add = members.length <= 3 || (members.length < 7 && memberRng.chance(0.5));
     let result;
-    if (add) {
+    if (add && opts.raft?.unsafeMultiServerChanges === true) {
+      // The unsafe mode jumps by two servers at once, which the checker must report.
+      result = leader.proposeConfig([...members, cluster.spawn(), cluster.spawn()]);
+    } else if (add) {
       // A server that was removed earlier comes back with its old state; otherwise a brand new one joins.
       const returning = outside.length > 0 && (memberRng.chance(0.6) || cluster.ids.length >= size + 5);
       const id = returning ? memberRng.pick(outside) : cluster.spawn();
