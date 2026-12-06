@@ -31,3 +31,9 @@ jobs:
         run: npm run fuzz -- --seeds 2000 --membership
       - name: Fuzz 2000 seeds with membership changes, compaction, PreVote, CheckQuorum and transfers
         run: npm run fuzz -- --seeds 2000 --membership --pre-vote --check-quorum --transfers --snapshot-threshold 8
+      - name: Run the examples
+        run: |
+          node examples/membership.ts
+          node examples/partition.ts
+      - name: Benchmarks run
+        run: npm run bench -- --seeds 1 --only latency

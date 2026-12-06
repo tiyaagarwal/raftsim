@@ -12,6 +12,7 @@
     "typecheck": "tsc",
     "coverage": "node --test --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-coverage-lines=97 --test-coverage-branches=90 --test-coverage-functions=95 \"test/**/*.test.ts\"",
     "fuzz": "node bin/fuzz.ts",
+    "bench": "node bin/bench.ts",
     "check": "npm run typecheck && npm test"
   },
   "keywords": [
