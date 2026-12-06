@@ -166,9 +166,11 @@ describe("SafetyChecker configuration checks", () => {
     assert.throws(() => d.entryCommitted(1, 1, config(1, [1, 2, 4])), /ConfigSafety/);
   });
 
-  it("flags a leader that is not in its own configuration or lacks a majority of it", () => {
+  it("flags a leader that lacks a majority of its configuration, whether or not it is a member", () => {
     const c = new SafetyChecker([1, 2, 3]);
-    assert.throws(() => c.leaderElected(4, 1, new RaftLog(), { members: [1, 2, 3], votes: new Set([4, 1, 2]) }), /ConfigSafety/);
+    assert.throws(() => c.leaderElected(4, 1, new RaftLog(), { members: [1, 2, 3], votes: new Set([4, 1]) }), /ConfigSafety/);
+    // A leader that is being removed may win with the other servers' votes alone.
+    c.leaderElected(4, 5, new RaftLog(), { members: [1, 2, 3], votes: new Set([4, 1, 2]) });
     assert.throws(() => c.leaderElected(1, 2, new RaftLog(), { members: [1, 2, 3], votes: new Set([1]) }), /ConfigSafety/);
     // Votes from servers outside the configuration do not count.
     assert.throws(() => c.leaderElected(1, 3, new RaftLog(), { members: [1, 2, 3], votes: new Set([1, 8, 9]) }), /ConfigSafety/);
@@ -214,5 +216,21 @@ describe("deliberately unsafe membership changes", () => {
       }
     }
     assert.equal(caught, 5);
+  });
+});
+
+describe("membership regressions found by the fuzzer", () => {
+  it("a server whose own removal is uncommitted can still campaign (seed 8100)", () => {
+    // The freshest log belonged to a deposed leader that had proposed its own removal; nobody else could win without it.
+    runChaos({ seed: 8100, membership: true });
+  });
+
+  it("the same, with every other feature on (seed 4910)", () => {
+    runChaos({
+      seed: 4910,
+      membership: true,
+      transfers: true,
+      raft: { preVote: true, checkQuorum: true, snapshotThreshold: 8, batchDelay: 5 },
+    });
   });
 });
