@@ -7,6 +7,7 @@
  *   node bin/fuzz.ts --seed 1234 --trace     # replay one seed with an event trace
  *   node bin/fuzz.ts --snapshot-threshold 8  # compact aggressively, so followers need snapshots
  *   node bin/fuzz.ts --snapshot-threshold 8 --unsafe-snapshots  # snapshots drop sessions; caught
+ *   node bin/fuzz.ts --batch-delay 10        # leaders hold proposals for 10 ticks to send them together
  *   node bin/fuzz.ts --pre-vote --check-quorum   # enable the liveness extensions
  *   node bin/fuzz.ts --transfers             # add leadership transfers to the fault mix
  *   node bin/fuzz.ts --membership           # add and remove servers while faults are injected
@@ -37,6 +38,7 @@ const { values } = parseArgs({
     readers: { type: "string", default: "3" },
     clients: { type: "string", default: "3" },
     "snapshot-threshold": { type: "string", default: "0" },
+    "batch-delay": { type: "string", default: "0" },
     trace: { type: "boolean", default: false },
     "stop-on-failure": { type: "boolean", default: false },
   },
@@ -61,6 +63,7 @@ const clients = int("clients", values.clients);
 
 const readers = int("readers", values.readers);
 const snapshotThreshold = int("snapshot-threshold", values["snapshot-threshold"]);
+const batchDelay = int("batch-delay", values["batch-delay"]);
 const switches = (["unsafe", "unsafe-reads", "unsafe-snapshots", "no-sessions", "pre-vote", "check-quorum", "transfers", "membership", "unsafe-config"] as const).filter((f) => values[f]);
 
 const started = performance.now();
@@ -81,6 +84,7 @@ for (const seed of seeds) {
         ...(values["no-sessions"] && { unsafeNoSessions: true }),
         raft: {
           snapshotThreshold,
+          batchDelay,
           preVote: values["pre-vote"],
           checkQuorum: values["check-quorum"],
           unsafeCommitPreviousTerms: values.unsafe,
@@ -132,7 +136,8 @@ if (reports.length > 0) {
 }
 if (failures.length > 0) {
   const flags =
-    switches.map((f) => ` --${f}`).join("") + (snapshotThreshold > 0 ? ` --snapshot-threshold ${snapshotThreshold}` : "");
+    switches.map((f) => ` --${f}`).join("") + (snapshotThreshold > 0 ? ` --snapshot-threshold ${snapshotThreshold}` : "") +
+    (batchDelay > 0 ? ` --batch-delay ${batchDelay}` : "");
   console.log(`  replay with: node bin/fuzz.ts --seed ${failures[0]?.seed}${flags} --trace`);
   process.exitCode = 1;
 }
