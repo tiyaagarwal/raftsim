@@ -12,7 +12,7 @@ import { Cluster, type NetworkConfig } from "./cluster.ts";
 import { History } from "./history.ts";
 import { InvariantViolation, sameEntry } from "./invariants.ts";
 import { checkLinearizable } from "./linearizability.ts";
-import type { NodeId, RaftConfig } from "./raft.ts";
+import type { NodeId, RaftConfig, RaftNode } from "./raft.ts";
 import { Rng } from "./rng.ts";
 
 export interface ChaosOptions {
@@ -34,6 +34,11 @@ export interface ChaosOptions {
   readonly unsafeNoSessions?: boolean;
   /** Also ask the leader to hand over to a random node now and then. */
   readonly transfers?: boolean;
+  /**
+   * Also change the membership now and then: add a fresh or previously removed
+   * server, or remove a current one (possibly the leader), one at a time.
+   */
+  readonly membership?: boolean;
   readonly trace?: (line: string) => void;
 }
 
@@ -56,6 +61,9 @@ export interface ChaosReport {
   readonly partitions: number;
   /** Leadership transfers a leader agreed to start. */
   readonly transfers: number;
+  /** Membership changes a leader accepted, and the voters at the end. */
+  readonly configChanges: number;
+  readonly finalMembers: readonly NodeId[];
   readonly messages: number;
 }
 
@@ -119,12 +127,13 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   });
   // Separate stream so the fault schedule doesn't shift when protocol internals change.
   const rng = new Rng(opts.seed * 7919 + 17);
-  const maxDown = Math.floor((size - 1) / 2);
   let proposals = 0;
   let crashes = 0;
   let partitions = 0;
   let transfers = 0;
+  let configChanges = 0;
   let writeId = 0;
+  const memberRng = new Rng(opts.seed * 15_485_863 + 5);
   const clientRng = new Rng(opts.seed * 104_729 + 3);
   const history = new History();
   const withSession = opts.unsafeNoSessions !== true;
@@ -141,6 +150,31 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     }
   };
 
+  /** Crash budget: a majority of every configuration that may be in force must stay up. */
+  const maxDown = (): number => {
+    const view = cluster.leader()?.members ?? cluster.checker.committedConfig;
+    return Math.floor((Math.min(view.length, cluster.checker.committedConfig.length) - 1) / 2);
+  };
+
+  const changeMembership = (): void => {
+    const leader = cluster.leader();
+    if (leader === null) return;
+    const members = leader.members;
+    const outside = cluster.ids.filter((id) => !members.includes(id));
+    const add = members.length <= 3 || (members.length < 7 && memberRng.chance(0.5));
+    let result;
+    if (add) {
+      // A server that was removed earlier comes back with its old state; otherwise a brand new one joins.
+      const returning = outside.length > 0 && (memberRng.chance(0.6) || cluster.ids.length >= size + 5);
+      const id = returning ? memberRng.pick(outside) : cluster.spawn();
+      result = leader.addServer(id);
+      if (!result.ok && !returning) cluster.crash(id);
+    } else {
+      result = leader.removeServer(memberRng.pick(members));
+    }
+    if (result.ok) configChanges++;
+  };
+
   const propose = (): void => {
     const id = `w${++writeId}`;
     const r = cluster.propose({ kind: "set", key: `k${rng.int(0, 8)}`, value: id, id });
@@ -150,12 +184,13 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   while (cluster.now < ticks) {
     cluster.runFor(rng.int(100, 600));
     pollClients();
+    if (opts.membership === true && memberRng.chance(0.15)) changeMembership();
     const down = cluster.ids.filter((id) => !cluster.isUp(id));
     const roll = rng.next();
     if (roll < 0.35) {
       for (let i = rng.int(1, 6); i > 0; i--) propose();
     } else if (roll < 0.5) {
-      if (down.length < maxDown) {
+      if (down.length < maxDown()) {
         // Bias towards killing the leader: that is where the interesting bugs live.
         const leader = cluster.leader();
         const victim: NodeId =
@@ -185,6 +220,9 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   const converged = (): boolean => {
     const leader = cluster.leader();
     if (leader === null) return false;
+    // Wait for the last membership change to finish: every voter must be up and caught up.
+    const voters = leader.members.map((id) => cluster.node(id));
+    if (leader.members.join() !== cluster.checker.committedConfig.join()) return false;
     // A write accepted by a leader that is then deposed may be discarded
     // (it was never committed), so a client must retry against the new leader.
     // Once applied it may be compacted out of the log, so ask the state first.
@@ -199,7 +237,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     if (!applied) return false;
     for (const c of clients) c.poll(cluster);
     if (!clients.every((c) => c.idle)) return false;
-    return cluster.upNodes().every((n) => n.lastApplied === leader.commitIndex && n.term === leader.term);
+    return voters.every((n) => n !== null && n.lastApplied === leader.commitIndex && n.term === leader.term);
   };
   if (!cluster.runUntil(converged, 20_000)) {
     const state = cluster
@@ -210,7 +248,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   }
 
   // Every node must have reached an identical state machine...
-  const nodes = cluster.upNodes();
+  const finalMembers = (cluster.leader() as RaftNode).members;
+  const nodes = finalMembers.map((id) => cluster.node(id) as RaftNode);
   const reference = JSON.stringify(nodes[0]?.kv.entries() ?? []);
   for (const n of nodes) {
     if (JSON.stringify(n.kv.entries()) !== reference) {
@@ -224,7 +263,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   // ...and no committed entry may have been lost anywhere. Compacted ones
   // live on in snapshots, which were checked against a replay when loaded.
   for (const [index, entry] of cluster.checker.committed) {
-    for (const id of cluster.ids) {
+    for (const id of finalMembers) {
       const log = cluster.logOf(id);
       if (index <= log.snapshotIndex) continue;
       const mine = log.get(index);
@@ -249,6 +288,8 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
     crashes,
     partitions,
     transfers,
+    configChanges,
+    finalMembers,
     messages: cluster.messagesSent,
   };
 }
