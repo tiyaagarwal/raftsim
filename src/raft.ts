@@ -659,8 +659,13 @@ export class RaftNode {
   #onElectionTimeout(): void {
     this.#electionTimer = null;
     if (this.#role === "leader") return;
-    // Not (or not yet) a voter: wait to be told what the configuration is.
-    if (!this.#members.includes(this.id)) return this.#resetElectionTimer();
+    // Not (or not yet) a voter: wait to be told what the configuration is. The
+    // exception is a server whose removal is still uncommitted. It may hold the
+    // most up-to-date log, which nobody else can win without; its votes are
+    // counted under the configuration that excludes it.
+    if (!this.#members.includes(this.id) && !(this.#members.length > 0 && this.#configIndex > this.#commitIndex)) {
+      return this.#resetElectionTimer();
+    }
     if (this.#config.preVote) this.#startPreVote();
     else this.#startElection();
   }
@@ -668,7 +673,7 @@ export class RaftNode {
   #startPreVote(): void {
     // Our term, vote and role stay as they are until a majority is on side.
     this.#leaderId = null;
-    this.#preVotes = new Set([this.id]);
+    this.#preVotes = new Set(this.#members.includes(this.id) ? [this.id] : []);
     this.#resetElectionTimer();
     if (this.#preVotes.size >= this.#majority()) return this.#startElection();
     const term = this.#state.currentTerm + 1;
@@ -685,7 +690,7 @@ export class RaftNode {
     s.votedFor = this.id;
     this.#role = "candidate";
     this.#leaderId = null;
-    this.#votes = new Set([this.id]);
+    this.#votes = new Set(this.#members.includes(this.id) ? [this.id] : []);
     this.#resetElectionTimer();
     if (this.#votes.size >= this.#majority()) return this.#becomeLeader();
     const { lastIndex: lastLogIndex, lastTerm: lastLogTerm } = s.log;
