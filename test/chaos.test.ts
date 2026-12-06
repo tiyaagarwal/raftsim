@@ -148,3 +148,56 @@ describe("reads under chaos", () => {
     assert.doesNotThrow(() => runChaos({ seed: 11 }));
   });
 });
+
+describe("SafetyChecker configuration checks", () => {
+  const config = (term: number, members: number[]): Entry => ({ term, command: { kind: "config", members } });
+
+  it("accepts a chain of one-server changes", () => {
+    const c = new SafetyChecker([1, 2, 3]);
+    c.entryCommitted(1, 1, config(1, [1, 2, 3, 4]));
+    c.entryCommitted(1, 2, config(1, [2, 3, 4]));
+    assert.deepEqual(c.committedConfig, [2, 3, 4]);
+  });
+
+  it("flags a committed change of two servers, or of none", () => {
+    const c = new SafetyChecker([1, 2, 3]);
+    assert.throws(() => c.entryCommitted(1, 1, config(1, [1, 2, 3, 4, 5])), /ConfigSafety/);
+    const d = new SafetyChecker([1, 2, 3]);
+    assert.throws(() => d.entryCommitted(1, 1, config(1, [1, 2, 4])), /ConfigSafety/);
+  });
+
+  it("flags a leader that is not in its own configuration or lacks a majority of it", () => {
+    const c = new SafetyChecker([1, 2, 3]);
+    assert.throws(() => c.leaderElected(4, 1, new RaftLog(), { members: [1, 2, 3], votes: new Set([4, 1, 2]) }), /ConfigSafety/);
+    assert.throws(() => c.leaderElected(1, 2, new RaftLog(), { members: [1, 2, 3], votes: new Set([1]) }), /ConfigSafety/);
+    // Votes from servers outside the configuration do not count.
+    assert.throws(() => c.leaderElected(1, 3, new RaftLog(), { members: [1, 2, 3], votes: new Set([1, 8, 9]) }), /ConfigSafety/);
+    c.leaderElected(1, 4, new RaftLog(), { members: [1, 2, 3], votes: new Set([1, 3]) });
+  });
+});
+
+describe("chaos with membership changes", () => {
+  it("keeps every property while servers come and go, over many seeds", () => {
+    let changes = 0;
+    for (let seed = 1; seed <= 40; seed++) {
+      changes += runChaos({ seed, membership: true }).configChanges;
+    }
+    assert.ok(changes > 100, `only ${changes} membership changes happened`);
+  });
+
+  it("also holds with compaction, PreVote, CheckQuorum and transfers", () => {
+    for (let seed = 1; seed <= 25; seed++) {
+      runChaos({
+        seed,
+        membership: true,
+        transfers: true,
+        raft: { snapshotThreshold: 8, preVote: true, checkQuorum: true },
+      });
+    }
+  });
+
+  it("regression: joining servers that know no configuration must still vote", () => {
+    // Seed 889 (without PreVote) once stalled for good: the quorum needed votes from empty new servers, which refused to give them.
+    runChaos({ seed: 889, membership: true });
+  });
+});
