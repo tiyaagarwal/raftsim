@@ -245,7 +245,7 @@ export function runChaos(opts: ChaosOptions): ChaosReport {
   if (!cluster.runUntil(converged, 20_000)) {
     const state = cluster
       .upNodes()
-      .map((n) => `n${n.id}:${n.role}/t${n.term}/c${n.commitIndex}/a${n.lastApplied}/len${n.lastLogIndex}`)
+      .map((n) => `n${n.id}:${n.role}/t${n.term}/c${n.commitIndex}/a${n.lastApplied}/len${n.lastLogIndex}/m[${n.members}]`)
       .join(" ");
     throw new LivenessFailure(`cluster did not converge within 20000 ticks after healing (${state})`);
   }

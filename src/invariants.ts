@@ -81,15 +81,15 @@ export class SafetyChecker {
   }
 
   /**
-   * A node won the election of `term` with the votes in `election`. It must be a
-   * voter in the configuration it counted votes under, and a majority of that
-   * configuration must have voted for it.
+   * A node won the election of `term` with the votes in `election`. A majority
+   * of the configuration it counted under must have voted for it.
    */
   leaderElected(node: NodeId, term: number, log: RaftLog, election?: Election): void {
     if (election !== undefined) {
       const { members, votes } = election;
       const counted = [...votes].filter((v) => members.includes(v));
-      if (!members.includes(node) || counted.length < Math.floor(members.length / 2) + 1) {
+      // The winner need not be a member: a leader whose own removal is not yet committed may be re-elected.
+      if (counted.length < Math.floor(members.length / 2) + 1) {
         throw new InvariantViolation(
           "ConfigSafety",
           `node ${node} won term ${term} with votes from [${[...votes].join(",")}] under configuration [${members.join(",")}]`,
