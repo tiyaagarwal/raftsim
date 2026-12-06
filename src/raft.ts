@@ -56,6 +56,14 @@ export interface PersistentState {
   log: RaftLog;
   /** The state machine as of `log.snapshotIndex`; null until the first compaction. */
   snapshot: KvSnapshot | null;
+  /**
+   * The voting members before any configuration entry: the cluster the node
+   * was created in, or none at all for a node that joins later and learns the
+   * membership from its leader. Defaults to the node and its constructor peers.
+   */
+  initialMembers?: readonly NodeId[];
+  /** The membership as of `log.snapshotIndex`; null until the first compaction. */
+  snapshotMembers?: readonly NodeId[] | null;
 }
 
 export interface RequestVote {
@@ -110,6 +118,8 @@ export interface InstallSnapshot {
   readonly lastIncludedIndex: number;
   readonly lastIncludedTerm: number;
   readonly snapshot: KvSnapshot;
+  /** The membership as of `lastIncludedIndex`. */
+  readonly members: readonly NodeId[];
   readonly readRound: number;
 }
 
@@ -237,6 +247,19 @@ export type ReadResult =
   | { readonly ok: true; readonly readIndex: number }
   | { readonly ok: false; readonly leaderHint: NodeId | null };
 
+/**
+ * Outcome of a membership change request. A change is only accepted by a
+ * leader that has committed an entry of its own term and has no other change
+ * outstanding, and only if it adds or removes exactly one voter.
+ */
+export type ChangeResult =
+  | { readonly ok: true; readonly index: number; readonly term: number }
+  | {
+      readonly ok: false;
+      readonly reason: "not-leader" | "in-progress" | "not-ready" | "transferring" | "invalid";
+      readonly leaderHint: NodeId | null;
+    };
+
 export type ReadCallback = (result: ReadResult) => void;
 
 interface PendingRead {
@@ -249,7 +272,12 @@ export class RaftNode {
   readonly id: NodeId;
   readonly kv = new KvStore();
 
-  readonly #peers: readonly NodeId[];
+  /** Voting members in force, sorted: the latest configuration entry in the log, committed or not. */
+  #members: readonly NodeId[] = [];
+  #peers: readonly NodeId[] = [];
+  /** Log index of the configuration entry in force, or 0 if it came from the snapshot or the start. */
+  #configIndex = 0;
+  readonly #initialMembers: readonly NodeId[];
   readonly #state: PersistentState;
   readonly #host: Host;
   readonly #config: RaftConfig;
@@ -286,10 +314,11 @@ export class RaftNode {
       throw new Error("election timeout must exceed the heartbeat interval");
     }
     this.id = id;
-    this.#peers = [...peers];
+    this.#initialMembers = [...(state.initialMembers ?? [id, ...peers])].sort((a, b) => a - b);
     this.#state = state;
     this.#host = host;
     this.#config = config;
+    this.#recomputeConfig();
   }
 
   // ---- observers -----------------------------------------------------------
@@ -314,6 +343,10 @@ export class RaftNode {
   }
   get lastLogIndex(): number {
     return this.#state.log.lastIndex;
+  }
+  /** The voting members this node currently believes in, in id order. */
+  get members(): readonly NodeId[] {
+    return this.#members;
   }
 
   // ---- lifecycle -----------------------------------------------------------
@@ -389,6 +422,10 @@ export class RaftNode {
 
   receive(msg: Message): void {
     if (this.#stopped) return;
+    // A server that is not in our configuration (one that was removed and does
+    // not know it yet) must not be able to disturb the cluster, not even by
+    // bumping our term with a vote request (Raft thesis, section 4.2.3).
+    if ((msg.type === "RequestVote" || msg.type === "PreVote") && !this.#members.includes(msg.candidate)) return;
     // A PreVote and a grant of one name a term nobody has entered yet.
     const prospective = msg.type === "PreVote" || (msg.type === "PreVoteReply" && msg.granted);
     if (!prospective && msg.term > this.#state.currentTerm) this.#becomeFollower(msg.term);
@@ -427,6 +464,7 @@ export class RaftNode {
 
   #onRequestVoteReply(m: RequestVoteReply): void {
     if (this.#role !== "candidate" || m.term !== this.#state.currentTerm || !m.granted) return;
+    if (!this.#members.includes(m.from)) return;
     this.#votes.add(m.from);
     if (this.#votes.size >= this.#majority()) this.#becomeLeader();
   }
@@ -449,6 +487,7 @@ export class RaftNode {
 
   #onPreVoteReply(m: PreVoteReply): void {
     if (this.#preVotes === null || m.forTerm !== this.#state.currentTerm + 1 || !m.granted) return;
+    if (!this.#members.includes(m.from)) return;
     this.#preVotes.add(m.from);
     if (this.#preVotes.size >= this.#majority()) this.#startElection();
   }
@@ -491,6 +530,7 @@ export class RaftNode {
       return this.#replyToLeader(m, false, 0, i);
     }
 
+    let configTouched = false;
     for (let k = 0; k < entries.length; k++) {
       const index = prevLogIndex + 1 + k;
       const entry = entries[k] as Entry;
@@ -503,9 +543,14 @@ export class RaftNode {
           );
         }
         log.truncateFrom(index); // drop the conflicting suffix
+        configTouched ||= index <= this.#configIndex;
       }
       log.append(entry);
+      configTouched ||= entry.command.kind === "config";
     }
+    // A configuration is in force from the moment it is in the log, and goes
+    // back to the previous one if its entry is discarded.
+    if (configTouched) this.#recomputeConfig();
 
     const matchIndex = prevLogIndex + entries.length;
     if (m.leaderCommit > this.#commitIndex) {
@@ -522,6 +567,8 @@ export class RaftNode {
     if (m.lastIncludedIndex > this.#commitIndex) {
       this.#state.log.installSnapshot(m.lastIncludedIndex, m.lastIncludedTerm);
       this.#state.snapshot = m.snapshot;
+      this.#state.snapshotMembers = [...m.members];
+      this.#recomputeConfig();
       this.#loadSnapshot(m.lastIncludedIndex, m.snapshot);
     }
     this.#replyToLeader(m, true, m.lastIncludedIndex, 0);
@@ -585,6 +632,8 @@ export class RaftNode {
   #onElectionTimeout(): void {
     this.#electionTimer = null;
     if (this.#role === "leader") return;
+    // Not (or not yet) a voter: wait to be told what the configuration is.
+    if (!this.#members.includes(this.id)) return this.#resetElectionTimer();
     if (this.#config.preVote) this.#startPreVote();
     else this.#startElection();
   }
@@ -644,11 +693,10 @@ export class RaftNode {
     this.#leaderId = this.id;
     this.#electionTimer?.();
     this.#electionTimer = null;
-    for (const peer of this.#peers) {
-      this.#nextIndex.set(peer, this.lastLogIndex + 1);
-      this.#matchIndex.set(peer, 0);
-      this.#ackedRound.set(peer, 0);
-    }
+    this.#nextIndex.clear();
+    this.#matchIndex.clear();
+    this.#ackedRound.clear();
+    for (const peer of this.#peers) this.#trackPeer(peer);
     this.#snapshotInFlight.clear();
     // A no-op in the new term lets the leader commit entries left over from
     // earlier terms (it may only count replicas of current-term entries).
@@ -667,7 +715,7 @@ export class RaftNode {
     // The longest election timeout leaves room for several heartbeat round trips.
     this.#quorumTimer = this.#setTimer(this.#config.electionTimeoutMax, () => {
       if (this.#role !== "leader") return;
-      if (this.#responsive.size + 1 >= this.#majority()) return this.#scheduleQuorumCheck();
+      if (this.#countSelf() + this.#responsive.size >= this.#majority()) return this.#scheduleQuorumCheck();
       this.#leaderId = null;
       this.#becomeFollower(this.#state.currentTerm);
     });
@@ -701,6 +749,7 @@ export class RaftNode {
         lastIncludedIndex: log.snapshotIndex,
         lastIncludedTerm: log.snapshotTerm,
         snapshot,
+        members: this.#configAt(log.snapshotIndex),
         readRound: this.#readRound,
       });
       return;
@@ -733,7 +782,7 @@ export class RaftNode {
     const term = this.#state.currentTerm;
     for (let n = this.lastLogIndex; n > this.#commitIndex; n--) {
       if (this.#termAt(n) !== term && !this.#config.unsafeCommitPreviousTerms) break;
-      let replicas = 1; // self
+      let replicas = this.#countSelf();
       for (const peer of this.#peers) if ((this.#matchIndex.get(peer) ?? 0) >= n) replicas++;
       if (replicas >= this.#majority()) {
         this.#setCommitIndex(n);
@@ -755,6 +804,95 @@ export class RaftNode {
       this.#host.onApply?.(this.id, this.#lastApplied, entry);
     }
     this.#maybeCompact();
+    this.#stepDownIfRemoved();
+  }
+
+  // ---- membership ----------------------------------------------------------
+
+  /**
+   * Ask this node, as leader, to add or remove one voter. `members` is the
+   * complete new membership; it must differ from the current one by exactly
+   * one server. The change is in force on the leader at once, and finished when
+   * the returned index commits.
+   */
+  proposeConfig(members: readonly NodeId[]): ChangeResult {
+    const refuse = (reason: "not-leader" | "in-progress" | "not-ready" | "transferring" | "invalid"): ChangeResult => ({
+      ok: false,
+      reason,
+      leaderHint: this.#leaderId,
+    });
+    if (this.#stopped || this.#role !== "leader") return refuse("not-leader");
+    if (this.#transfer !== null) return refuse("transferring");
+    // Two changes at once could be decided by disjoint majorities.
+    if (this.#configIndex > this.#commitIndex) return refuse("in-progress");
+    // Until this term has committed something, the leader cannot know which
+    // earlier configuration entry is really committed (thesis, section 4.1).
+    if (this.#termAt(this.#commitIndex) !== this.#state.currentTerm) return refuse("not-ready");
+    const next = [...new Set(members)].sort((a, b) => a - b);
+    const added = next.filter((m) => !this.#members.includes(m));
+    const removed = this.#members.filter((m) => !next.includes(m));
+    if (next.length === 0 || added.length + removed.length !== 1) return refuse("invalid");
+    const term = this.#state.currentTerm;
+    const index = this.#state.log.append(Object.freeze({ term, command: { kind: "config", members: next } as const }));
+    this.#recomputeConfig();
+    for (const peer of this.#peers) this.#sendAppend(peer);
+    this.#advanceCommit();
+    return { ok: true, index, term };
+  }
+
+  addServer(server: NodeId): ChangeResult {
+    return this.proposeConfig([...this.#members, server]);
+  }
+
+  removeServer(server: NodeId): ChangeResult {
+    return this.proposeConfig(this.#members.filter((m) => m !== server));
+  }
+
+  /** The membership in force after applying every configuration entry up to `index`. */
+  #configAt(index: number): readonly NodeId[] {
+    const { log } = this.#state;
+    for (let i = Math.min(index, log.lastIndex); i >= log.firstIndex; i--) {
+      const command = (log.get(i) as Entry).command;
+      if (command.kind === "config") return command.members;
+    }
+    return this.#state.snapshotMembers ?? this.#initialMembers;
+  }
+
+  /** Re-derive the configuration from the log; call after anything that may have changed it. */
+  #recomputeConfig(): void {
+    const { log } = this.#state;
+    this.#configIndex = 0;
+    for (let i = log.lastIndex; i >= log.firstIndex; i--) {
+      if ((log.get(i) as Entry).command.kind === "config") {
+        this.#configIndex = i;
+        break;
+      }
+    }
+    this.#members = this.#configAt(log.lastIndex);
+    this.#peers = this.#members.filter((m) => m !== this.id);
+    if (this.#role !== "leader") return;
+    for (const peer of [...this.#nextIndex.keys()]) {
+      if (this.#peers.includes(peer)) continue;
+      this.#nextIndex.delete(peer);
+      this.#matchIndex.delete(peer);
+      this.#ackedRound.delete(peer);
+      this.#snapshotInFlight.delete(peer);
+      this.#responsive.delete(peer);
+    }
+    for (const peer of this.#peers) if (!this.#nextIndex.has(peer)) this.#trackPeer(peer);
+  }
+
+  #trackPeer(peer: NodeId): void {
+    this.#nextIndex.set(peer, this.lastLogIndex + 1);
+    this.#matchIndex.set(peer, 0);
+    this.#ackedRound.set(peer, 0);
+  }
+
+  /** Once the entry that removes this leader has committed, the leader's job is done. */
+  #stepDownIfRemoved(): void {
+    if (this.#role !== "leader" || this.#members.includes(this.id) || this.#configIndex > this.#commitIndex) return;
+    this.#leaderId = null;
+    this.#becomeFollower(this.#state.currentTerm);
   }
 
   // ---- snapshots -----------------------------------------------------------
@@ -768,6 +906,7 @@ export class RaftNode {
     const snapshot = this.#config.unsafeSnapshotWithoutSessions ? { ...full, sessions: [] } : full;
     // Persisted together: a crash must never leave a compacted log without its snapshot.
     this.#state.snapshot = snapshot;
+    this.#state.snapshotMembers = this.#configAt(this.#lastApplied);
     log.compactTo(this.#lastApplied);
     this.#host.onSnapshot?.(this.id, this.#lastApplied, snapshot);
   }
@@ -807,7 +946,7 @@ export class RaftNode {
 
   #roundConfirmed(round: number): boolean {
     if (round > this.#readRound) return false; // not started yet
-    let acks = 1; // self
+    let acks = this.#countSelf();
     for (const peer of this.#peers) if ((this.#ackedRound.get(peer) ?? 0) >= round) acks++;
     return acks >= this.#majority();
   }
@@ -825,7 +964,12 @@ export class RaftNode {
   }
 
   #majority(): number {
-    return Math.floor((this.#peers.length + 1) / 2) + 1;
+    return Math.floor(this.#members.length / 2) + 1;
+  }
+
+  /** A leader that has been removed from the cluster manages it without counting itself. */
+  #countSelf(): number {
+    return this.#members.includes(this.id) ? 1 : 0;
   }
 
   #setTimer(delay: number, fn: () => void): Cancel {

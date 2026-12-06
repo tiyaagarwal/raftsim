@@ -51,7 +51,7 @@ describe("RaftNode with crafted messages", () => {
     node.receive(append(0, 0, four, 4));
     node.receive({
       type: "InstallSnapshot", term: 1, leader: 2, lastIncludedIndex: 2, lastIncludedTerm: 1,
-      snapshot: { data: [["x", "b"]], sessions: [] }, readRound: 0,
+      snapshot: { data: [["x", "b"]], sessions: [] }, members: [1, 2, 3], readRound: 0,
     });
     assert.equal(node.kv.get("x"), "d");
     assert.equal(node.lastApplied, 4);
