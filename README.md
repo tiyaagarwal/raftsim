@@ -158,7 +158,7 @@ Commit latency of one write on an idle leader (200 writes per run):
 | 9 | 0.05 | 18.5 | 18.3 | 27.0 |
 | 9 | 0.2 | 23.9 | 23.0 | 46.0 |
 
-Latency is one round trip to the fastest majority, so it grows slowly with cluster size, and loss hurts the tail most: at 20% loss a retransmission waits for the next heartbeat, which is why p99 is two to three times the median.
+Latency is one round trip to the fastest majority, so it grows slowly with cluster size, and loss hurts the tail most: at 20% loss p99 is two to three times the median.
 
 Throughput with 32 writes kept in flight (closed loop, 5,000 ticks):
 
@@ -188,7 +188,7 @@ A burst of 100 writes proposed at once (5 servers):
 | 10 | 43.7 | 0.29 |
 | 20 | 51.0 | 0.24 |
 
-Holding proposals for even 2 ticks cuts messages per entry by 30x for a burst, at the price of about 23 more ticks until the last one commits (the first flush leaves behind the 36 entries beyond the batch limit of 64, which need a second round trip). Under steady closed-loop load the same setting does not reduce messages, for the reason above.
+Holding proposals for even 2 ticks cuts messages per entry by about 30x for a burst, at the price of about 23 more ticks until the last one commits. I have not isolated why the cost is that high; a likely part is that a burst of 100 exceeds the batch limit of 64, so it needs a second round trip. Under steady closed-loop load the same setting does not reduce messages, for the reason above.
 
 ## Usage
 

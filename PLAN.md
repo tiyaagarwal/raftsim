@@ -39,11 +39,12 @@ each one checked by the simulator, with measured results in the README.
   - [x] unit tests: lagging follower caught up by snapshot, crash during catch-up
 - [x] Sat 12-05, pulled from Stretch: read batching, PreVote, CheckQuorum, leadership
       transfer, property tests (log, event queue, snapshots), coverage gate in CI
-- [ ] Sun 12-06: membership changes, benchmarks, docs
-  - [ ] single-server membership changes (thesis section 4.1), one change in flight at a time
-  - [ ] chaos adds/removes nodes; Election Safety checked per configuration
-  - [ ] benchmark script: commit latency and throughput vs cluster size, drop rate and batch size
-  - [ ] README: results table, design notes for each feature, limitations
+- [x] Sun 12-06: membership changes, benchmarks, docs
+  - [x] single-server membership changes (thesis section 4.1), one change in flight at a time
+  - [x] chaos adds/removes nodes; configuration safety checked per change and per election
+  - [x] benchmark script: commit latency and throughput vs cluster size, drop rate and batch size
+  - [x] README: results table, design notes for each feature, limitations
+- [x] Sun 12-06, pulled from Stretch: proposal batching (`batchDelay`), burst benchmark, examples/, two liveness bugs found and fixed by the membership fuzzer
 
 ## Stretch
 
