@@ -432,8 +432,17 @@ export class RaftNode {
     if (this.#stopped) return;
     // A server that is not in our configuration (one that was removed and does
     // not know it yet) must not be able to disturb the cluster, not even by
-    // bumping our term with a vote request (Raft thesis, section 4.2.3).
-    if ((msg.type === "RequestVote" || msg.type === "PreVote") && !this.#members.includes(msg.candidate)) return;
+    // bumping our term with a vote request (Raft thesis, section 4.2.3). A node
+    // that has not learned any configuration yet cannot tell, and does vote:
+    // otherwise a cluster whose quorum includes brand-new servers could not
+    // elect a leader to bring them up to date.
+    if (
+      (msg.type === "RequestVote" || msg.type === "PreVote") &&
+      this.#members.length > 0 &&
+      !this.#members.includes(msg.candidate)
+    ) {
+      return;
+    }
     // A PreVote and a grant of one name a term nobody has entered yet.
     const prospective = msg.type === "PreVote" || (msg.type === "PreVoteReply" && msg.granted);
     if (!prospective && msg.term > this.#state.currentTerm) this.#becomeFollower(msg.term);
